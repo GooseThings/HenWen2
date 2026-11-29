@@ -98,6 +98,16 @@ def _fresh_session_callsigns():
     henwen_app._sip_session_callsigns.cache_clear()
 
 
+@pytest.fixture(autouse=True)
+def _fresh_dvswitch_bridge_node():
+    """_dvswitch_bridge_node_cached() memoizes the bridge node for 30s; one
+    DVSwitch test's enabled bridge would otherwise leak into later tests'
+    node lookups and bridge checks."""
+    henwen_app._dvswitch_bridge_node_cached.cache_clear()
+    yield
+    henwen_app._dvswitch_bridge_node_cached.cache_clear()
+
+
 @pytest.fixture()
 def client(fresh_db):
     """Flask test client backed by an isolated DB and a clean active-session table."""

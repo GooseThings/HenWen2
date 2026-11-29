@@ -1026,13 +1026,15 @@ def get_db():
         interval_sound  TEXT    NOT NULL DEFAULT 'short',
         final_sound     TEXT    NOT NULL DEFAULT 'short'
     )""")
-    # Same play_cmd convention as announcements/nws_alert_config -- 'localplay'
-    # reaches only other connected ASL nodes, never this node's own local
-    # RF-attached repeater/controller; 'playback' reaches that local RF gear
-    # too, but also every currently-linked node's own (possibly RF) equipment.
-    # A node acting as its own repeater controller needs 'playback' for the
-    # ID to actually transmit on its own RF at all -- see the warning next
-    # to this setting in the Manager UI.
+    # Same play_cmd convention as announcements/nws_alert_config. 'localplay'
+    # plays on this node's own transmitter (app_rpt RPT_TXCONF), which is
+    # what an ID for this node's RF needs; links hear it only through the
+    # idle-time whisper, and only phone-mode/EchoLink links get that.
+    # 'playback' (RPT_CONF) also plays on every linked node, so an ID can go
+    # out on a linked repeater that isn't this station's. It is only needed
+    # when the radio to identify is on another node linked to this one.
+    # _bridge_safe_play_cmd() sends 'playback' as 'localplay' while the
+    # DVSwitch bridge is linked, so nothing goes out on DMR.
     _id_cols = {r[1] for r in conn.execute("PRAGMA table_info(id_configs)").fetchall()}
     if 'play_cmd' not in _id_cols:
         conn.execute("ALTER TABLE id_configs ADD COLUMN play_cmd TEXT NOT NULL DEFAULT 'localplay'")
@@ -6309,6 +6311,82 @@ def _dvswitch_bridge_keyed():
             if link.get("keyed"):
                 return True
     return not seen
+
+
+def _dvswitch_bridge_nodes(local_nodes) -> set:
+    """Every local node that is a DVSwitch bridge: the configured bridge
+    node whether or not DVSwitch is enabled in Manager (disabling it there
+    neither stops the bridge services nor unlinks it), plus any local node
+    whose rxchannel is USRP, which is how a bridge built by hand looks."""
+    bridges = set()
+    cfg = _get_dvswitch_config()
+    if cfg and cfg["bridge_node"]:
+        bridges.add(str(cfg["bridge_node"]))
+    for n in local_nodes:
+        rx = _node_rxchannel(n) or ""
+        if rx.upper().startswith("USRP/"):
+            bridges.add(str(n))
+    return bridges
+
+
+def _dvswitch_bridge_reachable(node) -> bool:
+    """True when audio played into `node`'s link conference would reach a
+    DVSwitch bridge, i.e. go out on DMR: a bridge is linked to `node`,
+    directly or through other local nodes. Only local nodes have AMI
+    status, so the walk stops at remote peers. A local node on the way
+    with missing or stale status counts as reaching the bridge, so an AMI
+    hiccup can't send a `playback` onto DMR."""
+    content = read_conf_file(RPT_CONF_PATH)
+    if content is None:
+        # Can't tell which nodes are local or which is a bridge, and
+        # Asterisk may still be running a chain read from it earlier.
+        return True
+    # Nodes the AMI poller has status for are local too, in case rpt.conf
+    # changed since Asterisk loaded it.
+    local = {str(n) for n in get_node_numbers(content)} | {str(n) for n in list(_ami_cache)}
+    node = str(node)
+    bridges = _dvswitch_bridge_nodes(local)
+    if not bridges:
+        return False
+    local.add(node)
+    seen, todo = set(), [node]
+    now = time.time()
+    while todo:
+        n = todo.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        if n in bridges:
+            return True
+        if n not in local:
+            continue
+        st = _ami_cache.get(n)
+        if st is None or now - _ami_cache_ts.get(n, 0) > CACHE_TTL:
+            return True
+        peers = set(st.get("links") or {})
+        for c in st.get("connected") or []:
+            peers.add(str(c.get("node", "")) if isinstance(c, dict) else str(c))
+        todo.extend(p for p in peers if p and p not in seen)
+    return False
+
+
+def _bridge_safe_play_cmd(play_cmd: str, node, what: str) -> str:
+    """The app_rpt play command to actually use for `play_cmd` on `node`.
+
+    `rpt playback` joins the telemetry to RPT_CONF, so every link hears it,
+    the DVSwitch bridge included: an announcement, ID or NWS alert would go
+    out on the bridge's DMR talkgroup. `rpt localplay` joins RPT_TXCONF only,
+    which is this node's own transmitter. Its idle-time "whisper" to links
+    goes only to phone-mode, EchoLink and tlb links (link_may_altlink(),
+    app_rpt rpt_link.c), never to a node-to-node link like the bridge. So
+    while the bridge is reachable, playback is sent as localplay: local RF
+    and browser listeners still hear it, DMR does not, and neither do other
+    linked AllStar nodes."""
+    if play_cmd != "playback" or not _dvswitch_bridge_reachable(node):
+        return play_cmd
+    log("INFO", f"[DVSWITCH] DMR bridge is linked to {node}: playing {what} "
+                f"with localplay instead of playback")
+    return "localplay"
 
 
 def lookup_node(node: str) -> dict:
@@ -14499,7 +14577,8 @@ def _run_due_announcements():
             continue
 
         sound_arg = f"{SOUNDS_SUBDIR}/{row['slug']}"
-        cmd = f"rpt {row['play_cmd']} {node} {sound_arg}"
+        play_cmd = _bridge_safe_play_cmd(row["play_cmd"], node, f"announcement '{name}'")
+        cmd = f"rpt {play_cmd} {node} {sound_arg}"
         log("INFO", f"[ANNOUNCE] Firing '{row['name']}' on {node}: {cmd!r}")
         try:
             def _play(ami, _cmd=cmd):
@@ -14886,7 +14965,9 @@ def api_ann_play(ann_id):
         return jsonify({"error": "Sound file not found on disk"}), 404
 
     sound_arg = f"{SOUNDS_SUBDIR}/{row['slug']}"
-    cmd       = f"rpt {row['play_cmd']} {row['node']} {sound_arg}"
+    play_cmd  = _bridge_safe_play_cmd(row["play_cmd"], row["node"],
+                                      f"announcement '{row['name']}' (test)")
+    cmd       = f"rpt {play_cmd} {row['node']} {sound_arg}"
     log("INFO", f"[ANNOUNCE] Test play '{row['name']}': {cmd!r}")
 
     try:
@@ -19668,7 +19749,8 @@ def _play_id_sound(row, event: str = "final", test: bool = False) -> str:
     interval and final IDs seconds apart, which the monitor can't do."""
     node = row["node"]
     path = _id_sound_for(row, event)
-    cmd  = f"rpt {row['play_cmd']} {node} {path}"
+    play_cmd = _bridge_safe_play_cmd(row["play_cmd"], node, f"{event} ID '{row['name']}'")
+    cmd  = f"rpt {play_cmd} {node} {path}"
     verb = "Test-playing" if test else "Playing"
     log("INFO", f"[ID] {verb} {event} ID for '{row['name']}' on {node}: {cmd!r}")
     def _play(ami, _cmd=cmd):

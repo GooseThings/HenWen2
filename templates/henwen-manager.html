@@ -1303,6 +1303,7 @@ pre.codeblock { background: var(--bg3); padding: 12px; border-radius: 4px; font-
               <option value="localplay">Local only (localplay)</option>
               <option value="playback">All linked nodes (playback)</option>
             </select>
+            <div class="muted" style="font-size:0.75rem;margin-top:3px">While the DMR bridge is linked, All linked nodes plays as Local only, so it doesn't go out on DMR.</div>
           </div>
           <div>
             <label class="toggle-label" style="display:block;margin-bottom:3px">Voice</label>
@@ -2402,7 +2403,7 @@ sudo bash /opt/HenWen2/setup/browser-tx/setup-https.sh --http-only              
     <div class="page-sub">FCC-compliant repeater identification — plays your ID on key-up, every 10 min during activity, and after the transmission ends.</div>
 
     <div style="border:1px solid var(--warn);border-radius:6px;padding:10px 12px;margin-bottom:14px;font-size:0.8rem;color:var(--warn);max-width:820px">
-      <strong>Playback mode (below) decides where your ID actually goes.</strong> <strong>Local only</strong> reaches other connected AllStarLink nodes, but never this node's own local RF-attached repeater/controller — if this node's purpose is to <em>be</em> your repeater's controller, that mode alone will never put the ID out over your own RF at all. <strong>All connected links</strong> reaches your own RF equipment too, which most repeater-controller nodes need for a valid FCC ID — but it also plays out on every currently-linked node and their own equipment, which may itself be RF-connected. If another repeater happens to be linked when your ID fires, your ID goes out on their RF too, identifying a station that isn't theirs on a system they don't control. Know which mode you actually need before enabling this.
+      <strong>Playback mode (below) decides where your ID actually goes.</strong> <strong>Local only</strong> plays on this node's own transmitter, which is what an ID for this node's RF needs. Browser listeners hear it too while nobody is talking, but linked AllStar nodes don't. <strong>All connected links</strong> also plays on every linked node. If another repeater is linked when your ID fires, your ID goes out on their RF too, identifying a station that isn't theirs on a system they don't control. Use it only when the radio you need to identify is on a different node linked to this one. While the DMR bridge is linked, All connected links plays as Local only, so the ID doesn't go out on DMR.
     </div>
 
     <datalist id="nid-sounds"></datalist>
@@ -2430,9 +2431,10 @@ sudo bash /opt/HenWen2/setup/browser-tx/setup-https.sh --http-only              
           <div>
             <label class="toggle-label" style="display:block;margin-bottom:3px">Playback</label>
             <select id="nid-play-cmd" class="val-input" style="width:100%">
-              <option value="localplay">Local only (localplay) — other connected nodes, not this node's own RF</option>
-              <option value="playback">All connected links (playback) — this node's own RF too, plus every linked node's</option>
+              <option value="localplay">Local only (localplay) — this node's own transmitter</option>
+              <option value="playback">All connected links (playback) — this node's transmitter plus every linked node</option>
             </select>
+            <div class="muted" style="font-size:0.75rem;margin-top:3px">While the DMR bridge is linked, All linked nodes plays as Local only, so it doesn't go out on DMR.</div>
           </div>
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:0 10px">
             <div>
@@ -2630,6 +2632,7 @@ sudo bash /opt/HenWen2/setup/browser-tx/setup-https.sh --http-only              
               <option value="localplay">Local only (localplay)</option>
               <option value="playback">All linked nodes (playback)</option>
             </select>
+            <div class="muted" style="font-size:0.75rem;margin-top:3px">While the DMR bridge is linked, All linked nodes plays as Local only, so it doesn't go out on DMR.</div>
           </div>
           <div>
             <label class="toggle-label" style="display:block;margin-bottom:3px">Interval (minutes between plays)</label>
@@ -7775,7 +7778,7 @@ function annEditForm(a) {
       '<select id="ane-cmd-' + a.id + '" class="val-input" style="width:100%">' +
         '<option value="localplay"' + (a.play_cmd==='localplay'?' selected':'') + '>Local only (localplay)</option>' +
         '<option value="playback"' + (a.play_cmd==='playback'?' selected':'') + '>All linked nodes (playback)</option>' +
-      '</select></div>' +
+      '</select><div class="muted" style="font-size:0.75rem;margin-top:3px">While the DMR bridge is linked, All linked nodes plays as Local only, so it doesn\'t go out on DMR.</div></div>' +
     '<div><label class="toggle-label" style="display:block;margin-bottom:3px">Window start</label>' +
       '<input type="time" id="ane-wstart-' + a.id + '" class="val-input" value="' + esc(a.window_start) + '" style="width:100%"></div>' +
     '<div><label class="toggle-label" style="display:block;margin-bottom:3px">Window end</label>' +
@@ -8314,9 +8317,9 @@ function nidEditForm(c) {
         nidEventSelects('nide', c.id, c) + '</div></div>' +
     '<div style="grid-column:1/-1"><label class="toggle-label" style="display:block;margin-bottom:3px">Playback</label>' +
       '<select id="nide-cmd-' + c.id + '" class="val-input" style="width:100%">' +
-        '<option value="localplay"' + (c.play_cmd!=='playback'?' selected':'') + '>Local only (localplay) — other connected nodes, not this node\'s own RF</option>' +
-        '<option value="playback"' + (c.play_cmd==='playback'?' selected':'') + '>All connected links (playback) — this node\'s own RF too, plus every linked node\'s</option>' +
-      '</select></div>' +
+        '<option value="localplay"' + (c.play_cmd!=='playback'?' selected':'') + '>Local only (localplay) — this node\'s own transmitter</option>' +
+        '<option value="playback"' + (c.play_cmd==='playback'?' selected':'') + '>All connected links (playback) — this node\'s transmitter plus every linked node</option>' +
+      '</select><div class="muted" style="font-size:0.75rem;margin-top:3px">While the DMR bridge is linked, All linked nodes plays as Local only, so it doesn\'t go out on DMR.</div></div>' +
     '<div><label class="toggle-label" style="display:block;margin-bottom:3px">Interval ID (sec)</label>' +
       '<input type="number" id="nide-int-' + c.id + '" class="val-input" value="' + c.interval_sec + '" min="60" style="width:100%"></div>' +
     '<div><label class="toggle-label" style="display:block;margin-bottom:3px">Final ID delay (sec)</label>' +
