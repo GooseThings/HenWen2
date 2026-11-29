@@ -86,21 +86,46 @@ in `apply.sh` — nothing about the STFU integration is a one-way door.
 
 ### `stfu.service` doesn't auto-restart on its own by default
 
-`stfu`'s own shipped systemd unit lists exit code 255 (its own documented
-`ERROR_SERVER_TIMEOUT`, see the comment block at the bottom of
-`/usr/lib/systemd/system/stfu.service`) in `RestartPreventExitStatus`, so
-systemd deliberately does **not** auto-restart it on that exit. Confirmed
-live: an idle-period BrandMeister connection timeout left the bridge
-silently dead — no audio, no error surfaced anywhere in HenWen — for hours
-until manually noticed and restarted. A server timeout is exactly the kind
-of transient condition that should just retry, unlike the unit's other
-prevented codes (251 port-in-use, 253 ini-parse-error, 254 fatal-error),
-which really do need a human to look at the config before retrying would
-help. `apply.sh` installs a systemd drop-in
-(`/etc/systemd/system/stfu.service.d/henwen-restart-on-timeout.conf`) that
-removes only 255 from that list, leaving the other three untouched. A
-drop-in rather than editing the package's own unit file directly, so it
-survives a `stfu` package upgrade.
+`stfu`'s own shipped systemd unit lists exit codes 255 and 254 in
+`RestartPreventExitStatus` (see the comment block at the bottom of
+`/usr/lib/systemd/system/stfu.service`), so systemd never restarts it after
+either. Both are what a BrandMeister outage produces:
+
+- **255** (`ERROR_SERVER_TIMEOUT`): an established connection timed out.
+- **254** (`ERROR_FATAL_ERROR`): on the next run STFU tries the login three
+  times itself, about 6s apart, logs `Retry count exceeded`, and gives up.
+
+So any outage longer than about 20s left the bridge silently dead, with no
+audio and no error anywhere in HenWen, until someone restarted it by hand.
+Confirmed live twice: first for hours after an idle-period timeout, then
+for about 36 hours after the server stopped answering (2026-11-28), once
+the 255 restart had run into 254.
+
+`apply.sh` installs a systemd drop-in
+(`/etc/systemd/system/stfu.service.d/henwen-restart-on-timeout.conf`):
+
+```ini
+[Service]
+RestartPreventExitStatus=
+RestartPreventExitStatus=251 253
+RestartSec=60
+```
+
+- 251 (port in use) and 253 (ini parse error) stay blocked, since those
+  need someone to fix the config before a retry could help.
+- `RestartSec=60` paces the retries to three login attempts per ~80s while
+  BrandMeister is unreachable. BrandMeister publishes no reconnect limit
+  (its help site's only timed block is loop prevention for short key-ups);
+  the pacing is a courtesy to its master servers.
+- The delay is fixed rather than growing (`RestartSteps=`) because systemd
+  resets the restart counter only on a manual start: a growing delay would
+  ratchet up across separate outages and stay at its maximum.
+- A wrong BrandMeister password also ends in 254, so it is retried at the
+  same pace. The STFU log shows the login error either way.
+
+A drop-in, rather than an edit to the package's own unit file, survives a
+`stfu` package upgrade. Re-run guided setup (or `apply.sh`) to install the
+current version on an existing bridge.
 
 ### `stfu.service`'s reload signal actually kills it (logrotate)
 

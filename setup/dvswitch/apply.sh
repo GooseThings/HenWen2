@@ -361,25 +361,35 @@ if [ "$DVS_DMR_NETWORK" = "brandmeister" ]; then
     patch_ini "$DVSWITCH_INI" "STFU" "StartTG" "$DVS_STFU_STARTTG"
   fi
 
-  # stfu.service's own shipped unit lists exit code 255 (its own
-  # documented ERROR_SERVER_TIMEOUT, per the comment block at the bottom of
-  # /usr/lib/systemd/system/stfu.service) in RestartPreventExitStatus,
-  # so systemd deliberately does NOT auto-restart it on that exit --
-  # confirmed live this left the bridge silently dead (no audio, no error
-  # anywhere) for hours after an idle-period BrandMeister connection
-  # timeout, requiring a manual restart to notice and fix. A server
-  # timeout is exactly the kind of transient condition that should be
-  # retried, unlike the unit's other prevented codes (251 port-in-use, 253
-  # ini-parse-error, 254 fatal-error) which really do need a human to look
-  # at the config -- so this drop-in removes only 255 from the list rather
-  # than clearing it entirely. A drop-in (not editing the package's own
-  # unit file directly) survives a `stfu` package upgrade.
-  echo "== Installing stfu.service systemd drop-in (auto-restart on server timeout)"
+  # stfu.service's own shipped unit lists exit codes 255 and 254 in
+  # RestartPreventExitStatus, so systemd never restarts it after either.
+  # Both happen when BrandMeister stops answering (confirmed live):
+  #   255 ERROR_SERVER_TIMEOUT -- an established connection timed out.
+  #   254 ERROR_FATAL_ERROR    -- on the next run STFU tries the login three
+  #       times itself (~6s apart), logs "Retry count exceeded" and gives up.
+  # So a BrandMeister outage longer than ~20s left the bridge dead, with no
+  # error anywhere in HenWen, until someone restarted it by hand (once for
+  # ~36 hours). Only 251 (port in use) and 253 (ini parse error) are left
+  # blocked: those really do need a human to fix the config first.
+  #
+  # RestartSec=60 paces the retries: during an outage, three login attempts
+  # per ~80s. BrandMeister publishes no reconnect limit; the pacing is a
+  # courtesy to its master servers. A fixed
+  # delay rather than RestartSteps=, because systemd only resets the
+  # restart counter on a manual start, so a growing delay would ratchet up
+  # across separate outages and stay at its maximum. With a 60s delay the
+  # unit's default start limit (5 starts in 10s) can't trip.
+  #
+  # A drop-in (not editing the package's own unit file) survives a `stfu`
+  # package upgrade. The filename predates 254 being included; it's kept so
+  # existing installs are overwritten and rollback.sh still removes it.
+  echo "== Installing stfu.service systemd drop-in (auto-restart when BrandMeister is unreachable)"
   mkdir -p /etc/systemd/system/stfu.service.d
   cat > /etc/systemd/system/stfu.service.d/henwen-restart-on-timeout.conf <<'DROPIN'
 [Service]
 RestartPreventExitStatus=
-RestartPreventExitStatus=251 253 254
+RestartPreventExitStatus=251 253
+RestartSec=60
 DROPIN
   systemctl daemon-reload
 

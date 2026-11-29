@@ -191,3 +191,28 @@ def test_audio_only_exits_before_anything_else():
     exit_at = SRC.index('if [ "$AUDIO_ONLY" = 1 ]; then')
     assert SRC.index('[ -n "$DVS_LATITUDE" ]') > exit_at
     assert SRC.index("apt-get install") > exit_at
+
+
+def _stfu_dropin():
+    text = open(SCRIPT).read()
+    start = text.index("henwen-restart-on-timeout.conf <<'DROPIN'\n") + len("henwen-restart-on-timeout.conf <<'DROPIN'\n")
+    return text[start:text.index("\nDROPIN\n", start)].splitlines()
+
+
+def test_stfu_dropin_restarts_after_brandmeister_outage():
+    lines = _stfu_dropin()
+    assert lines[0] == "[Service]"
+    prevent = [l.split("=", 1)[1] for l in lines if l.startswith("RestartPreventExitStatus=")]
+    # Clear the shipped list first, then block only the config errors.
+    assert prevent[0] == ""
+    blocked = set(prevent[-1].split())
+    assert blocked == {"251", "253"}
+    assert "254" not in blocked and "255" not in blocked
+
+
+def test_stfu_dropin_paces_retries():
+    lines = _stfu_dropin()
+    delays = [l.split("=", 1)[1] for l in lines if l.startswith("RestartSec=")]
+    assert delays and int(delays[-1]) >= 60
+    # A growing delay would never reset between outages (see README).
+    assert not any(l.startswith(("RestartSteps=", "RestartMaxDelaySec=")) for l in lines)
