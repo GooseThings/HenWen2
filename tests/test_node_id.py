@@ -118,6 +118,12 @@ class _FakeAmi:
 
 
 class TestPlayIdSoundCommand:
+    @pytest.fixture(autouse=True)
+    def _no_bridge(self, monkeypatch):
+        """An rpt.conf with no DVSwitch bridge, so playback stays playback
+        (see tests/test_bridge_localplay.py for the bridge cases)."""
+        monkeypatch.setattr(app, "read_conf_file", lambda path: "[546054]\nrxchannel = SimpleUSB/x\n")
+
     def test_localplay_builds_the_expected_ami_command(self, monkeypatch):
         sent = {}
         monkeypatch.setattr(app, "ami_send_command", lambda fn: fn(_FakeAmi(sent)))

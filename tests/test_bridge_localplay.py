@@ -116,6 +116,21 @@ def test_disabled_dvswitch_still_protects_configured_bridge(bridge, monkeypatch)
     assert app._bridge_safe_play_cmd("playback", NODE, "x") == "localplay"
 
 
+def test_unreadable_rpt_conf_fails_safe(bridge, monkeypatch):
+    monkeypatch.setattr(app, "read_conf_file", lambda path: None)
+    _fresh_all(bridge, **{NODE: [OTHER], OTHER: [BRIDGE]})
+    assert app._bridge_safe_play_cmd("playback", NODE, "x") == "localplay"
+
+
+def test_node_polled_by_ami_counts_as_local(bridge, monkeypatch):
+    """1998 is gone from rpt.conf but Asterisk still runs it and the poller
+    still has its status, so the walk must go through it."""
+    conf = RPT_CONF.replace("[1998]", "[x1998]")
+    monkeypatch.setattr(app, "read_conf_file", lambda path: conf)
+    _fresh_all(bridge, **{NODE: [OTHER], OTHER: [BRIDGE]})
+    assert app._bridge_safe_play_cmd("playback", NODE, "x") == "localplay"
+
+
 def test_localplay_is_never_changed(bridge):
     _fresh_all(bridge, **{NODE: [BRIDGE]})
     assert app._bridge_safe_play_cmd("localplay", NODE, "x") == "localplay"

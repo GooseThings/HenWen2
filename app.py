@@ -6337,7 +6337,13 @@ def _dvswitch_bridge_reachable(node) -> bool:
     with missing or stale status counts as reaching the bridge, so an AMI
     hiccup can't send a `playback` onto DMR."""
     content = read_conf_file(RPT_CONF_PATH)
-    local = {str(n) for n in (get_node_numbers(content) if content else [])}
+    if content is None:
+        # Can't tell which nodes are local or which is a bridge, and
+        # Asterisk may still be running a chain read from it earlier.
+        return True
+    # Nodes the AMI poller has status for are local too, in case rpt.conf
+    # changed since Asterisk loaded it.
+    local = {str(n) for n in get_node_numbers(content)} | {str(n) for n in list(_ami_cache)}
     node = str(node)
     bridges = _dvswitch_bridge_nodes(local)
     if not bridges:

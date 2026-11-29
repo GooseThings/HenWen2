@@ -187,6 +187,12 @@ class _FakeAmi:
 
 
 class TestPlayCommandUsesTheEventsSlot:
+    @pytest.fixture(autouse=True)
+    def _no_bridge(self, monkeypatch):
+        """An rpt.conf with no DVSwitch bridge, so playback stays playback
+        (see tests/test_bridge_localplay.py for the bridge cases)."""
+        monkeypatch.setattr(app, "read_conf_file", lambda path: "[546054]\nrxchannel = SimpleUSB/x\n")
+
     @pytest.mark.parametrize("event,expected", [
         ("initial",  "henwen/long"),
         ("interval", "henwen/cw"),
