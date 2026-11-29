@@ -6313,17 +6313,36 @@ def _dvswitch_bridge_keyed():
     return not seen
 
 
+def _dvswitch_bridge_nodes(local_nodes) -> set:
+    """Every local node that is a DVSwitch bridge: the configured bridge
+    node whether or not DVSwitch is enabled in Manager (disabling it there
+    neither stops the bridge services nor unlinks it), plus any local node
+    whose rxchannel is USRP, which is how a bridge built by hand looks."""
+    bridges = set()
+    cfg = _get_dvswitch_config()
+    if cfg and cfg["bridge_node"]:
+        bridges.add(str(cfg["bridge_node"]))
+    for n in local_nodes:
+        rx = _node_rxchannel(n) or ""
+        if rx.upper().startswith("USRP/"):
+            bridges.add(str(n))
+    return bridges
+
+
 def _dvswitch_bridge_reachable(node) -> bool:
-    """True when audio played into `node`'s link conference would reach the
-    DVSwitch bridge, i.e. go out on DMR: the bridge is enabled and linked to
-    `node`, directly or through other local nodes (only local nodes have
-    AMI status, so the walk stops at remote peers). With no fresh AMI status
-    for `node` itself it answers True, so an AMI hiccup can't send a
-    `playback` onto DMR."""
-    bridge = _dvswitch_bridge_node_cached()
-    if not bridge:
-        return False
+    """True when audio played into `node`'s link conference would reach a
+    DVSwitch bridge, i.e. go out on DMR: a bridge is linked to `node`,
+    directly or through other local nodes. Only local nodes have AMI
+    status, so the walk stops at remote peers. A local node on the way
+    with missing or stale status counts as reaching the bridge, so an AMI
+    hiccup can't send a `playback` onto DMR."""
+    content = read_conf_file(RPT_CONF_PATH)
+    local = {str(n) for n in (get_node_numbers(content) if content else [])}
     node = str(node)
+    bridges = _dvswitch_bridge_nodes(local)
+    if not bridges:
+        return False
+    local.add(node)
     seen, todo = set(), [node]
     now = time.time()
     while todo:
@@ -6331,13 +6350,13 @@ def _dvswitch_bridge_reachable(node) -> bool:
         if n in seen:
             continue
         seen.add(n)
-        if n == bridge:
+        if n in bridges:
             return True
+        if n not in local:
+            continue
         st = _ami_cache.get(n)
         if st is None or now - _ami_cache_ts.get(n, 0) > CACHE_TTL:
-            if n == node:
-                return True
-            continue
+            return True
         peers = set(st.get("links") or {})
         for c in st.get("connected") or []:
             peers.add(str(c.get("node", "")) if isinstance(c, dict) else str(c))

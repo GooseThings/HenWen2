@@ -213,7 +213,7 @@ class TestPlayCommandUsesTheEventsSlot:
         """A Test Play must not log like the monitor firing on its own."""
         lines = []
         monkeypatch.setattr(app, "ami_send_command", lambda fn: fn(_FakeAmi({})))
-        monkeypatch.setattr(app, "log", lambda level, msg: lines.append(msg))
+        monkeypatch.setattr(app, "log", lambda level, msg: msg.startswith("[ID]") and lines.append(msg))
         row = dict(ALL_THREE, node="546054", name="Main ID", play_cmd="playback",
                    initial_sound="long", interval_sound="morse", final_sound="short")
         app._play_id_sound(row, "initial", test=test)

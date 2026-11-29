@@ -101,8 +101,8 @@ def _fresh_session_callsigns():
 @pytest.fixture(autouse=True)
 def _fresh_dvswitch_bridge_node():
     """_dvswitch_bridge_node_cached() memoizes the bridge node for 30s; one
-    DVSwitch test's enabled bridge would otherwise make a later test's
-    `playback` look like it reaches DMR (see _bridge_safe_play_cmd())."""
+    DVSwitch test's enabled bridge would otherwise leak into later tests'
+    node lookups and bridge checks."""
     henwen_app._dvswitch_bridge_node_cached.cache_clear()
     yield
     henwen_app._dvswitch_bridge_node_cached.cache_clear()

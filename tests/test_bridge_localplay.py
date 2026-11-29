@@ -15,10 +15,22 @@ import app
 
 NODE, BRIDGE, OTHER = "643930", "1999", "1998"
 
+RPT_CONF = """
+[643930]
+rxchannel = SimpleUSB/usb_643930
+[1998]
+rxchannel = Local/pseudo
+[1999]
+rxchannel = USRP/127.0.0.1:34001:32001  ; DVSwitch
+"""
+
 
 @pytest.fixture
 def bridge(monkeypatch):
-    monkeypatch.setattr(app, "_dvswitch_bridge_node_cached", lambda: BRIDGE)
+    """Three local nodes; 1999 is the bridge by rxchannel. DVSwitch config
+    is absent unless a test sets it."""
+    monkeypatch.setattr(app, "read_conf_file", lambda path: RPT_CONF)
+    monkeypatch.setattr(app, "_get_dvswitch_config", lambda: None)
     cache, ts = {}, {}
     monkeypatch.setattr(app, "_ami_cache", cache)
     monkeypatch.setattr(app, "_ami_cache_ts", ts)
@@ -27,6 +39,7 @@ def bridge(monkeypatch):
         cache[node] = {"links": {l: {"keyed": False} for l in links},
                        "connected": list(connected)}
         ts[node] = time.time() - age
+    status.cache, status.ts = cache, ts
     return status
 
 
@@ -39,47 +52,77 @@ class _FakeAmi:
         return []
 
 
-def test_no_bridge_configured_leaves_playback(monkeypatch):
-    monkeypatch.setattr(app, "_dvswitch_bridge_node_cached", lambda: None)
+def test_no_bridge_anywhere_leaves_playback(monkeypatch):
+    monkeypatch.setattr(app, "read_conf_file", lambda path: "[643930]\nrxchannel = SimpleUSB/x\n")
+    monkeypatch.setattr(app, "_get_dvswitch_config", lambda: None)
     assert app._bridge_safe_play_cmd("playback", NODE, "x") == "playback"
 
 
+def _fresh_all(bridge, **links):
+    for n in (NODE, OTHER, BRIDGE):
+        bridge(n, links=links.get(n, ()))
+
+
 def test_bridge_linked_directly_downgrades(bridge):
-    bridge(NODE, links=[BRIDGE, "N8GMZ"], connected=[BRIDGE])
+    _fresh_all(bridge, **{NODE: [BRIDGE, "N8GMZ"]})
     assert app._bridge_safe_play_cmd("playback", NODE, "x") == "localplay"
 
 
 def test_bridge_in_connected_list_only_still_counts(bridge):
+    _fresh_all(bridge)
     bridge(NODE, connected=[BRIDGE])
     assert app._bridge_safe_play_cmd("playback", NODE, "x") == "localplay"
 
 
 def test_bridge_linked_through_another_local_node(bridge):
-    bridge(NODE, links=[OTHER])
-    bridge(OTHER, links=[NODE, BRIDGE])
+    _fresh_all(bridge, **{NODE: [OTHER], OTHER: [NODE, BRIDGE]})
     assert app._bridge_safe_play_cmd("playback", NODE, "x") == "localplay"
 
 
 def test_bridge_up_but_not_linked_keeps_playback(bridge):
-    bridge(NODE, links=["546054"], connected=["546054"])
-    bridge(OTHER, links=[BRIDGE])          # bridge linked elsewhere, not reachable
+    _fresh_all(bridge, **{NODE: ["546054"], OTHER: [BRIDGE]})
     assert app._bridge_safe_play_cmd("playback", NODE, "x") == "playback"
 
 
 @pytest.mark.parametrize("age", [None, app.CACHE_TTL + 5])
-def test_unknown_state_fails_safe(bridge, age):
+def test_unknown_state_of_target_fails_safe(bridge, age):
     if age is not None:
         bridge(NODE, links=[], age=age)
     assert app._bridge_safe_play_cmd("playback", NODE, "x") == "localplay"
 
 
+@pytest.mark.parametrize("age", [None, app.CACHE_TTL + 5])
+def test_stale_local_node_in_chain_fails_safe(bridge, age):
+    """643930 -> 1998 (stale) -> bridge: 1998 can't be skipped."""
+    bridge(NODE, links=[OTHER])
+    bridge(BRIDGE)
+    if age is not None:
+        bridge(OTHER, links=[BRIDGE], age=age)
+    assert app._bridge_safe_play_cmd("playback", NODE, "x") == "localplay"
+
+
+def test_remote_peer_without_status_is_skipped(bridge):
+    _fresh_all(bridge, **{NODE: ["546054"]})
+    assert app._bridge_safe_play_cmd("playback", NODE, "x") == "playback"
+
+
+def test_disabled_dvswitch_still_protects_configured_bridge(bridge, monkeypatch):
+    """Disabling DVSwitch in Manager doesn't unlink the bridge."""
+    conf = RPT_CONF.replace("USRP/127.0.0.1:34001:32001", "Local/pseudo")
+    monkeypatch.setattr(app, "read_conf_file", lambda path: conf)
+    monkeypatch.setattr(app, "_get_dvswitch_config",
+                        lambda: {"enabled": 0, "bridge_node": BRIDGE})
+    _fresh_all(bridge, **{NODE: [BRIDGE]})
+    assert app._bridge_safe_play_cmd("playback", NODE, "x") == "localplay"
+
+
 def test_localplay_is_never_changed(bridge):
-    bridge(NODE, links=[BRIDGE])
+    _fresh_all(bridge, **{NODE: [BRIDGE]})
     assert app._bridge_safe_play_cmd("localplay", NODE, "x") == "localplay"
 
 
 def test_node_id_plays_localplay_while_bridge_linked(bridge, monkeypatch):
-    bridge(NODE, links=[BRIDGE])
+    _fresh_all(bridge, **{NODE: [BRIDGE]})
     sent = []
     monkeypatch.setattr(app, "ami_send_command", lambda fn: fn(_FakeAmi(sent)))
     row = {"node": NODE, "name": "Main ID", "play_cmd": "playback",
