@@ -203,7 +203,21 @@ PASSWORD_RESET_TOKEN_TTL   = 30 * 60     # an approved one-time link expires thi
 # admin+ picks the role up front so the invitee never hands their password
 # to anyone; one TTL suffices here since (unlike password reset) there's no
 # separate approval step, the invite link itself *is* the approval.
+# The creator picks the lifetime per invite from INVITE_TTL_CHOICES
+# (Manager > Users "Expires after"); INVITE_TOKEN_TTL is the default when a
+# request names none. "never" is stored as expires_at = INVITE_NEVER_EXPIRES
+# (-1): the column is NOT NULL and dropping that would mean rebuilding the
+# table, and 0 already reads as "expired" (a past timestamp).
 INVITE_TOKEN_TTL = 24 * 3600
+INVITE_NEVER_EXPIRES = -1
+INVITE_TTL_CHOICES = {
+    "1d":    1 * 86400,
+    "3d":    3 * 86400,
+    "7d":    7 * 86400,
+    "30d":  30 * 86400,
+    "never": None,
+}
+INVITE_TTL_DEFAULT = "1d"
 
 # Optional password pepper -- a server-side secret mixed into every password
 # before it reaches werkzeug's salted hash, so a leaked DB alone (without
@@ -2503,11 +2517,13 @@ def reset_password_page():
 
 def _prune_invites(db):
     """Mirrors _prune_password_reset_requests(): drop pending invites past
-    their own expiry (INVITE_TOKEN_TTL, checked against expires_at rather
-    than created_at directly so the ceiling lives in one place), plus any
+    their own expiry (checked against expires_at rather than created_at
+    directly so the ceiling lives in one place; INVITE_NEVER_EXPIRES rows
+    stay until used or revoked), plus any
     resolved row old enough it's just audit clutter."""
     now = time.time()
-    db.execute("DELETE FROM invites WHERE status='pending' AND expires_at < ?", (now,))
+    db.execute("DELETE FROM invites WHERE status='pending' AND expires_at >= 0 AND expires_at < ?",
+               (now,))
     db.execute("DELETE FROM invites WHERE status != 'pending' AND created_at < ?", (now - 7 * 86400,))
     db.commit()
 
@@ -2520,7 +2536,7 @@ def _get_valid_invite(db, token):
     token_hash = hashlib.sha256(token.encode()).hexdigest()
     inv = db.execute("SELECT * FROM invites WHERE token_hash=? AND status='pending'",
                      (token_hash,)).fetchone()
-    if inv and inv["expires_at"] < time.time():
+    if inv and inv["expires_at"] != INVITE_NEVER_EXPIRES and inv["expires_at"] < time.time():
         return None
     return inv
 
@@ -7824,6 +7840,10 @@ def api_invites_create():
     restrict_disconnect = bool(data.get("restrict_disconnect", False)) and role == "user"
     listen_only = bool(data.get("listen_only", False)) and role == "user"
     can_record = bool(data.get("can_record", False))
+    expires_in = str(data.get("expires_in") or INVITE_TTL_DEFAULT)
+    if expires_in not in INVITE_TTL_CHOICES:
+        return jsonify({"error": "expires_in must be one of: " + ", ".join(INVITE_TTL_CHOICES)}), 400
+    ttl = INVITE_TTL_CHOICES[expires_in]
 
     db = get_db()
     _prune_invites(db)
@@ -7835,13 +7855,17 @@ def api_invites_create():
                                  created_by, created_at, expires_at)
            VALUES (?,?,?,?,?,?,?,?)""",
         (token_hash, role, int(restrict_disconnect), int(can_record), int(listen_only),
-         session.get('username', ''), now, now + INVITE_TOKEN_TTL))
+         session.get('username', ''), now,
+         INVITE_NEVER_EXPIRES if ttl is None else now + ttl))
     db.commit()
-    log("INFO", f"[AUTH] Invite created (id={cur.lastrowid}, role={role}) by '{session.get('username','')}'")
+    log("INFO", f"[AUTH] Invite created (id={cur.lastrowid}, role={role}, expires={expires_in}) "
+                f"by '{session.get('username','')}'")
     return jsonify({
         "ok": True,
         "invite_url": url_for('accept_invite', token=token, _external=True),
-        "expires_in_hours": INVITE_TOKEN_TTL // 3600,
+        "expires_in": expires_in,
+        # null for a never-expiring invite
+        "expires_in_hours": None if ttl is None else ttl // 3600,
     })
 
 
@@ -7861,7 +7885,10 @@ def api_invites_list():
             continue
         if caller_role == 'admin' and r["role"] in ('owner', 'superuser', 'admin'):
             continue
-        out.append(dict(r))
+        d = dict(r)
+        if d["expires_at"] == INVITE_NEVER_EXPIRES:
+            d["expires_at"] = None  # never expires
+        out.append(d)
     return jsonify({"invites": out})
 
 

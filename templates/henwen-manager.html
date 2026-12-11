@@ -3228,6 +3228,18 @@ sudo bash /opt/HenWen2/setup/browser-tx/setup-https.sh --http-only              
             </select>
           </div>
         </div>
+        <div class="form-row" style="margin-bottom:14px">
+          <div>
+            <label style="font-size:0.82rem;font-weight:600;display:block;margin-bottom:4px">Link expires after</label>
+            <select id="inv-expires" style="width:100%;padding:5px 8px;border:1px solid var(--border);border-radius:4px;background:var(--bg3);color:var(--text);font-size:0.88rem">
+              <option value="1d">1 day</option>
+              <option value="3d">3 days</option>
+              <option value="7d">7 days</option>
+              <option value="30d">30 days</option>
+              <option value="never">Never expires (until used or revoked)</option>
+            </select>
+          </div>
+        </div>
         <div class="form-row" id="inv-restrict-disc-row" style="margin-bottom:14px;display:none">
           <div>
             <label style="display:inline-flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:0.86rem">
@@ -3265,7 +3277,7 @@ sudo bash /opt/HenWen2/setup/browser-tx/setup-https.sh --http-only              
     <div class="card" id="inv-link-card" style="display:none;max-width:700px">
       <div class="card-header"><h2>Invite Created</h2></div>
       <div class="card-body">
-        <div style="font-size:0.85rem;margin-bottom:8px">One-time link for a new <strong id="inv-link-role"></strong> account — give it to them yourself (in person, over the repeater, chat, whatever you'd normally use). It works once and expires in <span id="inv-link-ttl"></span> hours.</div>
+        <div style="font-size:0.85rem;margin-bottom:8px">One-time link for a new <strong id="inv-link-role"></strong> account — give it to them yourself (in person, over the repeater, chat, whatever you'd normally use). It works once and <span id="inv-link-ttl"></span>.</div>
         <div style="display:flex;gap:8px">
           <input id="inv-link-url" type="text" readonly class="val-input" style="flex:1;font-size:0.8rem" onclick="this.select()">
           <button class="btn btn-sm" onclick="invCopyLink()">Copy</button>
@@ -9066,7 +9078,7 @@ async function invitesLoad() {
                   : inv.role === 'admin'     ? 'rgba(88,166,255,.12);color:var(--accent)'
                   :                            'rgba(63,185,80,.1);color:var(--green)';
     var roleBadge = '<span style="background:' + roleColor + ';padding:1px 7px;border-radius:3px;font-size:0.75rem;font-weight:600">' + esc(inv.role) + '</span>';
-    var expires = new Date(inv.expires_at * 1000).toLocaleString();
+    var expires = inv.expires_at == null ? 'Never' : new Date(inv.expires_at * 1000).toLocaleString();
     return '<tr>'
       + '<td>' + roleBadge + '</td>'
       + '<td style="color:var(--text2);font-size:0.82rem">' + esc(inv.created_by) + '</td>'
@@ -9098,6 +9110,7 @@ function showCreateInviteForm() {
   document.getElementById('inv-form-card').style.display = '';
   restrictInviteRoleOptions();
   document.getElementById('inv-role').value = 'user';
+  document.getElementById('inv-expires').value = '1d';
   document.getElementById('inv-restrict-disconnect').checked = false;
   document.getElementById('inv-listen-only').checked = false;
   document.getElementById('inv-can-record').checked = false;
@@ -9116,7 +9129,8 @@ async function createInvite() {
   var payload = {
     role: document.getElementById('inv-role').value,
     restrict_disconnect: document.getElementById('inv-restrict-disconnect').checked,
-    listen_only: document.getElementById('inv-listen-only').checked
+    listen_only: document.getElementById('inv-listen-only').checked,
+    expires_in: document.getElementById('inv-expires').value
   };
   if (window._henwenRole === 'owner') payload.can_record = document.getElementById('inv-can-record').checked;
 
@@ -9128,7 +9142,10 @@ async function createInvite() {
   if (!r.ok) { st.style.color = 'var(--red)'; st.textContent = (r.data && r.data.error) || ('Error ' + r.status); return; }
 
   document.getElementById('inv-link-role').textContent = payload.role;
-  document.getElementById('inv-link-ttl').textContent   = r.data.expires_in_hours;
+  var hrs = r.data.expires_in_hours;
+  document.getElementById('inv-link-ttl').textContent   = hrs == null
+    ? 'never expires (revoke it from Pending Invites if it is no longer needed)'
+    : 'expires in ' + (hrs % 24 === 0 ? (hrs / 24) + (hrs === 24 ? ' day' : ' days') : hrs + ' hours');
   document.getElementById('inv-link-url').value         = r.data.invite_url;
   document.getElementById('inv-link-status').textContent = '';
   document.getElementById('inv-link-card').style.display = '';
