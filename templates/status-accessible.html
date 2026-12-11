@@ -166,6 +166,10 @@ footer { margin-top: 2.5rem; padding-top: 1rem; border-top: 2px solid var(--bord
 
 <div id="kiosk-banner" class="kiosk-banner" role="status" aria-live="polite" hidden></div>
 
+<!-- Parrot mode on (issue #34): danger-bordered like the weather banner,
+     since anyone keying up hears themselves played back over the air. -->
+<div id="parrot-banner" class="banner" role="status" aria-live="polite" hidden></div>
+
 <div id="live-status" class="live-status" role="status" aria-live="polite">Loading node status&hellip;</div>
 
 <main id="main-content">
@@ -414,6 +418,19 @@ async function refreshBoard() {
   } else {
     kioskBanner.hidden = true;
     kioskBanner.textContent = '';
+  }
+
+  var parrotBanner = document.getElementById('parrot-banner');
+  var parrotNodes = data.parrot_nodes || [];
+  if (parrotNodes.length) {
+    var parrotText = 'Parrot mode is on for node ' + parrotNodes.join(', ') +
+      ': anything you transmit is played back over the air.';
+    /* Same guard as the Owner banner: re-announce only on a change. */
+    if (parrotBanner.textContent !== parrotText) parrotBanner.textContent = parrotText;
+    parrotBanner.hidden = false;
+  } else {
+    parrotBanner.hidden = true;
+    parrotBanner.textContent = '';
   }
 
   var area = document.getElementById('node-status-area');
