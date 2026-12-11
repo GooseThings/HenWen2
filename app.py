@@ -3311,6 +3311,7 @@ def _poll_loop():
                     ami = _ami_ensure_connected()
                     for node in nodes:
                         status = _sip_overlay_keyed(node, ami.get_node_status(node))
+                        _sip_live_maybe_refresh(ami, node, status.get("connected", []))
                         _ami_cache[node]    = status
                         _ami_cache_ts[node] = time.time()
 
@@ -16304,6 +16305,102 @@ def _sip_session_callsigns():
         return frozenset()
 
 
+# Which provisioned callsigns have a live call right now. A link named like a
+# provisioned callsign is only a session if that account's call is up: an IAX
+# node or client can link under the same name (a node whose link name is NT0Y
+# while NT0Y also has an account). The AMI poll loop fills this from `core
+# show channels concise`, and only while such a name is linked
+# (_sip_live_maybe_refresh()), so a node with no listeners pays nothing.
+SIP_LIVE_REFRESH_SEC = 5     # re-list at most this often for already-known links
+SIP_LIVE_TRUST_SEC   = 30    # a listing older than this proves nothing
+SIP_LIVE_GRACE_SEC   = 120   # a call seen this recently still counts (its link
+                             # outlives the channel by a poll or two at hangup)
+_sip_live_lock = threading.Lock()
+_sip_live_seen = {}          # CALLSIGN -> last time a live call was seen
+_sip_live_state = {"ok_ts": 0.0, "checked_ts": 0.0}
+_sip_live_linked = {}        # node -> provisioned-callsign links seen last cycle
+
+
+def _sip_live_call_callsigns(lines):
+    """Callsigns with a live session call in `core show channels concise`
+    output: a channel in an account's henwen-u-<cs> context (any technology,
+    so a Local/ test call counts too) or named PJSIP/henwen-u-<cs>-*."""
+    out = set()
+    for line in lines:
+        parts = line.split('!')
+        if len(parts) < 14:
+            continue
+        m = _SIP_CONTEXT_RE.match(parts[1].strip())
+        cs = m.group(1).upper() if m else _sip_channel_callsign(parts[0].strip())
+        if cs:
+            out.add(cs)
+    return out
+
+
+def _sip_live_record(callsigns, now=None):
+    """Store one successful listing."""
+    now = time.time() if now is None else now
+    with _sip_live_lock:
+        for cs in callsigns:
+            _sip_live_seen[cs] = now
+        for cs, ts in list(_sip_live_seen.items()):
+            if now - ts > SIP_LIVE_GRACE_SEC:
+                del _sip_live_seen[cs]
+        _sip_live_state["ok_ts"] = _sip_live_state["checked_ts"] = now
+
+
+def _sip_live_reset():
+    with _sip_live_lock:
+        _sip_live_seen.clear()
+        _sip_live_linked.clear()
+        _sip_live_state["ok_ts"] = _sip_live_state["checked_ts"] = 0.0
+
+
+def _sip_live_verdict(callsign, now=None):
+    """True if this callsign's call was seen up recently, False if a recent
+    listing shows it is not, None when there is no recent listing to go by
+    (AMI trouble, or nothing has needed one yet)."""
+    now = time.time() if now is None else now
+    cs = str(callsign or '').upper()
+    with _sip_live_lock:
+        ts = _sip_live_seen.get(cs)
+        if ts is not None and now - ts <= SIP_LIVE_GRACE_SEC:
+            return True
+        if now - _sip_live_state["ok_ts"] <= SIP_LIVE_TRUST_SEC:
+            return False
+    return None
+
+
+def _sip_live_maybe_refresh(ami, node, connected, now=None):
+    """Called by the AMI poll loop, under _ami_pool_lock, right after a
+    node's status is read and before anything classifies its links. Lists
+    channels when a linked name is a provisioned callsign and either it was
+    not linked to this node last cycle or the last listing is older than
+    SIP_LIVE_REFRESH_SEC, so the first cycle that sees a new link already
+    knows what it is. Listing after the status read is safe: the channel
+    exists before app_rpt adds its link. A failed listing changes nothing,
+    and classification falls back to the name until one succeeds."""
+    now = time.time() if now is None else now
+    provisioned = _sip_session_callsigns()
+    ambiguous = {str(p).upper() for p in connected
+                 if p and not str(p).isdigit() and not str(p).startswith('0')} & provisioned
+    with _sip_live_lock:
+        new = ambiguous - _sip_live_linked.get(str(node), set())
+        _sip_live_linked[str(node)] = ambiguous
+        if not ambiguous:
+            return False
+        if not new and now - _sip_live_state["checked_ts"] < SIP_LIVE_REFRESH_SEC:
+            return False
+        _sip_live_state["checked_ts"] = now
+    try:
+        lines = ami.command('core show channels concise', log_level='DEBUG')
+    except Exception as e:
+        log('DEBUG', f"[SIP] Live-call listing failed: {e}")
+        return False
+    _sip_live_record(_sip_live_call_callsigns(lines), now)
+    return True
+
+
 def _sip_session_link(peer):
     """True for an app_rpt link that is a HenWen audio session rather than a
     node: the shared 1.x browser-TX link ("0HenWen-Web"), and every 2.0
@@ -16311,9 +16408,12 @@ def _sip_session_link(peer):
 
     The callsign alone can't decide it -- an IAX client (IAXRpt, DVSwitch
     Mobile) also links under a callsign -- so a letter-led name only counts
-    when it is an account's provisioned callsign. A '0'-prefixed name still
-    counts too: that is 0HenWen-Web, and a 2.0 session placed before the
-    rename. A numeric peer is never a session; that would be a node."""
+    when it is an account's provisioned callsign *and* that account's call
+    is up (_sip_live_verdict()). With no recent channel listing to go by,
+    the provisioned name alone decides, as it did before. A '0'-prefixed
+    name still counts too: that is 0HenWen-Web, and a 2.0 session placed
+    before the rename. A numeric peer is never a session; that would be a
+    node."""
     p = str(peer or '')
     if not p or p.isdigit():
         return False
@@ -16321,7 +16421,10 @@ def _sip_session_link(peer):
         return True
     if _anon_listen_link(p):
         return True
-    return p.upper() in _sip_session_callsigns()
+    if p.upper() not in _sip_session_callsigns():
+        return False
+    live = _sip_live_verdict(p)
+    return True if live is None else live
 
 
 def _sip_identity_rows(db=None):

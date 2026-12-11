@@ -65,10 +65,11 @@ with `0`, so nothing else needs it). Verified from source and live:
   `<node> HenWen User` where a node's location would be. Those rows are
   skipped by Favorites' connected set, the connect/monitor gates and the
   "already connected" bridge prompt.
-- **Classification is by name:** `_sip_session_link()` = a provisioned
-  callsign (cached 30s, cleared on provisioning) or a `0` name (shared
-  `0HenWen-Web`). Known collision: an IAX link named like a provisioned
-  callsign (e.g. a node whose link name is NT0Y) is treated as a session.
+- **Classification is by live call:** `_sip_session_link()` = a `0` name
+  (shared `0HenWen-Web`), the guest link, or a provisioned callsign whose
+  `henwen-u-<cs>` call is up (2026-12-11; before that the name alone
+  decided, and an IAX link named like a provisioned callsign was treated as
+  a session).
 - **Not reachable through app_rpt:** the keyed flag. `RPT_ALINKS`'s `K` is
   `l->lastrx1`, set only by a `RADIO_KEY` frame or by voice on non-phone
   links; a phone link's `*99` sets `lastrealrx` and keys the node
@@ -85,15 +86,15 @@ with `0`, so nothing else needs it). Verified from source and live:
 1. **Rest of the session-link work (issue #5).** Done in PR #10: keyed
    state from AMI `DTMFEnd` (`[SIP-KEY]` journal lines), and the row's X
    hangs up a listener's call (admin+, 60s redial hold). Left:
-   - Classify sessions by their live call (the `henwen-u-<cs>` context)
-     instead of by name, which removes the NT0Y-style collision.
+   - ~~Classify sessions by their live call~~ (done 2026-12-11: a
+     provisioned name counts only while a channel in its `henwen-u-<cs>`
+     context is up; see `_sip_live_maybe_refresh()`).
    - Smart Connector's idle-wait and the kiosk temp-link idle clock with
      listener links.
    - Live browser check of the listener disconnect (only unit-tested; the
      headless test call is a `Local/` channel, which the PJSIP hangup does
      not match).
-2. **Issue #4** — check stats.allstarlink.org now shows listeners; close it
-   if so.
+2. ~~**Issue #4**~~ — closed.
 3. **Phase 4** — recording and stream relay onto `outstreamcmd`.
 
 "Launch Updater" now updates 2.0 in place: `scripts/update.sh` fetches `main` from
@@ -410,7 +411,7 @@ per-listener (bridge member + link thread + DTLS-SRTP).
 | **2** ✅ | `users.callsign`, per-user SIP provisioning, per-user dialplan/context, revocation | A second account registers and hears node audio on its own credential. **Built:** PR #1 (schema, renderers, writer) merged; PR #2 (assignment route + Manager field, provisioning trigger + reload, revocation incl. hangup of live calls, `setup/sip-users/apply.sh`, `/api/tx/config` per-user identity, connector exclusion) open and deployed. **Verified live 2026-11-10** (N8GMZ registered and heard node audio on its own credential). |
 | **3** ✅ | Frontend: one call = audio; connect / MUTE / PTT | Two accounts connected at once, neither hears itself, PTT keys. **Built (PR #3):** `/api/audio/session` + `_doStartListenSIP()`; mic up front, PTT bar on confirm, playback-side Mute, no keyed RX mute, 1.x stream as the instrumented fallback. **Verified live 2026-11-10** (three accounts at once, no self-echo, PTT from each, zero fallbacks). |
 | **4** | Recording + stream relay onto `outstreamcmd` | A mid-QSO forced ID provably appears in a recording |
-| **5** | Delete the old pipeline and its tests; ~~wire `listen_only`~~ (done early, 2026-12-11: `Pm`); classify session links by live channel rather than name (may land earlier, with issue #5 step 3) | Full suite green on a smaller codebase |
+| **5** | Delete the old pipeline and its tests; ~~wire `listen_only`~~ (done early, 2026-12-11: `Pm`); ~~classify session links by live channel rather than name~~ (done early, 2026-12-11) | Full suite green on a smaller codebase |
 | **6** | Scaling measurement, concurrency cap, TURN, 1.x→2.0 migration | Documented concurrent-session ceiling |
 
 ### Phase 1 spike list
