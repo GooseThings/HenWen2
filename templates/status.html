@@ -6345,6 +6345,19 @@ function _kioskLoginComplete(d) {
   window._kioskUsername = d.username;
   window._kioskRestrictDisconnect = !!d.restrict_disconnect;
   window._kioskListenOnly = !!d.listen_only;
+  window._audioSessionNoTx = false;   /* re-asked on the next Listen */
+  /* Logged in while listening as a guest: swap the shared guest call for
+     this account's own, so it gets its own link (and PTT if allowed). */
+  if (typeof _sipIsGuest === 'function' && _sipIsGuest() && (_sip.session || _sip.active)) {
+    _stopListen();
+    var who = d.username;
+    /* Cancelled by _stopListen() (and so by logout), and re-checked here, so
+       a logout inside the gap can't restart audio nobody asked for. */
+    _guestUpgradeTimer = setTimeout(function() {
+      _guestUpgradeTimer = null;
+      if (window._kioskUsername === who && !_listenActive) _startListen(true);
+    }, 300);
+  }
   /* session.clear() on the server invalidated the CSRF token from the meta tag;
      refresh _csrfToken so subsequent apiFetch calls don't get 400s. */
   if (d.csrf_token) _csrfToken = d.csrf_token;
@@ -6434,6 +6447,9 @@ async function kioskLogout() {
   } catch(e) { /* non-fatal — a page reload would also fix it */ }
   window._kioskRole = '';
   window._kioskUsername = '';
+  window._kioskListenOnly = false;
+  window._audioSessionNoTx = false;
+  if (_guestUpgradeTimer) { clearTimeout(_guestUpgradeTimer); _guestUpgradeTimer = null; }
   updateKioskUserBar(null, null);
   if (_tx.armed) disarmTx();
   _txUpdateBtn();
@@ -7041,6 +7057,13 @@ function _txActiveSession() {
   return (window._sip && _sip.session) || _tx.session;
 }
 
+/* True while this page's audio session cannot transmit: the server said
+   listen-only or guest (/api/audio/session), or the live call has no PTT. */
+function _listenCannotTx() {
+  if (window._audioSessionNoTx) return true;
+  return !!(window._sip && _sip.session && !_sip.canTx);
+}
+
 function _txStatsSample(tag) {
   var sess = _txActiveSession();
   if (!sess || !sess.connection) return;
@@ -7092,8 +7115,16 @@ async function _txUpdateBtn() {
      one exception is a Listen-Only account (issue #157): the probe below
      answers false for one of those, same as an install with no TX secret at
      all, which is what actually hides the button in that case. */
-  var eligible = !!window._kioskRole && window.isSecureContext && navigator.mediaDevices && window.WebSocket;
-  if (!eligible) { btn.style.display = 'none'; dashFitNodeCard(); return; }
+  /* Nobody logged in (a guest listener included) and listen-only accounts
+     never see a TX control, whatever a probe answered earlier. */
+  var eligible = !!window._kioskRole && !window._kioskListenOnly && !_listenCannotTx() &&
+                 window.isSecureContext && navigator.mediaDevices && window.WebSocket;
+  if (!eligible) {
+    btn.style.display = 'none';
+    if (_tx.armed) disarmTx();
+    dashFitNodeCard();
+    return;
+  }
   try {
     var r = await apiFetch('/api/tx/config?probe=1');
     var j = r.ok ? await r.json() : {};
@@ -7645,6 +7676,7 @@ function _txBoundIceGathering(s, isLive, onNoCandidates) {
 
 async function armTx() {
   if (!window._kioskRole) { openKioskLogin(armTx, []); return; }
+  if (window._kioskListenOnly || _listenCannotTx()) { _txUpdateBtn(); return; }
   _tx.armed = true;
   document.getElementById('tx-bar').style.display = '';
   /* No _txStatus('Arming…') here — the TX button itself already reads
@@ -7814,6 +7846,7 @@ function _txMuteListen(muted) {
 }
 
 function _txKey() {
+  if (window._sip && _sip.session && !_sip.canTx) return;   /* listen-only / guest call */
   var sess = _txActiveSession();
   if (!sess || _tx.keyed || !sess.isEstablished()) return;
   _tx.keyed = true;
@@ -8429,6 +8462,8 @@ function _startListen(manual) {
     })
     .then(function(d) {
       if (!d) return;   /* 401 already handled above */
+      window._audioSessionNoTx = !!(d.listen_only || d.identity === 'anonymous');
+      _txUpdateBtn();
       if (d.kicked) {
         /* An admin disconnected this listener (/api/status/disconnect). Stop
            here: falling back to the 1.x stream or redialing would undo it. */
@@ -9246,6 +9281,7 @@ function _sipSilentStream() {
 }
 
 function _sipShowPtt(show) {
+  if (show && !_sip.canTx) show = false;
   var bar = document.getElementById('tx-bar'), ptt = document.getElementById('tx-ptt');
   if (bar) bar.style.display = show ? '' : 'none';
   if (ptt) ptt.disabled = !show;
@@ -9522,6 +9558,10 @@ function _sipTeardown() {
   var a = document.getElementById('node-audio');
   if (a && a.srcObject) a.srcObject = null;
   _sip.active = false; _sip.micOk = false; _sip.canTx = false; _sip.wsLostAt = 0;
+  /* A call that could not transmit kept Arm TX hidden; re-check now that
+     it is gone (e.g. a guest who logged in and pressed Stop). */
+  window._audioSessionNoTx = false;
+  _txUpdateBtn();
   return had;
 }
 
@@ -9546,7 +9586,10 @@ function _muteUpdateBtn(listenActive) {
   if (was !== show) dashFitNodeCard();
 }
 
+var _guestUpgradeTimer = null;   /* see _kioskLoginComplete() */
+
 function _stopListen() {
+  if (_guestUpgradeTimer) { clearTimeout(_guestUpgradeTimer); _guestUpgradeTimer = null; }
   var wasSip = _sipTeardown();   /* no-op when the 1.x path was in use */
   if (_listenStartTimer) { clearTimeout(_listenStartTimer);  _listenStartTimer = null; }
   if (_listenRenewTimer) { clearTimeout(_listenRenewTimer);  _listenRenewTimer = null; }

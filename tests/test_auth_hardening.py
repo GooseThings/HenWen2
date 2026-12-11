@@ -246,6 +246,22 @@ class TestMfaEnrollmentAndLogin:
         assert second.get_json()["ok"] is True
         assert second.get_json()["username"] == "bob"
 
+    def test_api_2fa_reports_effective_listen_only(self, client, create_user, fresh_db):
+        """A stale listen_only flag on a non-user role must not reach the
+        kiosk (it would hide Arm TX for an admin the server lets transmit)."""
+        create_user("owner1", role="owner")
+        create_user("adm", password="admins-password1", role="admin")
+        fresh_db.execute("UPDATE users SET listen_only=1 WHERE username='adm'")
+        fresh_db.commit()
+        adm_client = app.app.test_client()
+        _login(adm_client, "adm", "admins-password1")
+        secret, _ = self._enroll(adm_client)
+        fresh = app.app.test_client()
+        _api_login(fresh, "adm", "admins-password1")
+        done = fresh.post("/api/login/2fa", json={"code": pyotp.TOTP(secret).now()})
+        assert done.get_json()["ok"] is True
+        assert done.get_json()["listen_only"] is False
+
     def test_wrong_code_counts_toward_lockout(self, client, create_user):
         create_user("owner1", role="owner")
         create_user("bob", password="bobs-password1", role="user")
