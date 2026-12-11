@@ -6815,6 +6815,7 @@ async function stressTestLoadStatus() {
 
 /* ── Asterisk Updates ────────────────────────────────────────────────────── */
 var _aslTimer = null, _aslOffset = 0, _aslFastUntil = 0, _aslWarns = 0, _aslErrs = 0;
+var _aslRun = '', _aslPrevLevel = 'info';
 var _aslWasBusy = false;
 
 function stopAslUpdatePolling() {
@@ -6948,12 +6949,15 @@ function aslToggleIssuesOnly() {
 async function aslUpdateTick() {
   _aslTimer = null;
   if (currentPage !== 'asl-update') return;
-  var lr = await api('/api/asl-update/log?offset=' + _aslOffset);
+  var lr = await api('/api/asl-update/log?offset=' + _aslOffset
+    + '&run=' + encodeURIComponent(_aslRun) + '&prev=' + _aslPrevLevel);
   if (lr.ok && lr.data.exists) {
     aslAppendLog(lr.data.lines, lr.data.reset);
     _aslOffset = lr.data.offset;
+    _aslRun = lr.data.run || '';
+    if (lr.data.lines.length) _aslPrevLevel = lr.data.lines[lr.data.lines.length - 1].level;
   } else if (lr.ok && !lr.data.exists && _aslOffset) {
-    _aslOffset = 0;
+    _aslOffset = 0; _aslRun = ''; _aslPrevLevel = 'info';
   }
   var sr = await api('/api/asl-update/status');
   if (sr.ok) aslRenderStatus(sr.data);
@@ -6964,7 +6968,7 @@ async function aslUpdateTick() {
 
 async function aslUpdateLoad() {
   stopAslUpdatePolling();
-  _aslOffset = 0;
+  _aslOffset = 0; _aslRun = ''; _aslPrevLevel = 'info';
   document.getElementById('asl-log').innerHTML = '<div class="muted">No update has been run yet.</div>';
   _aslWarns = 0; _aslErrs = 0; aslUpdateCounters();
   aslUpdateTick();
@@ -6992,7 +6996,8 @@ async function aslUpdateInstall() {
     alert((r.data.error || 'Could not start the update.') + (r.data.hint ? '\n\n' + r.data.hint : ''));
     return;
   }
-  _aslOffset = 0;
+  _aslOffset = 0; _aslRun = ''; _aslPrevLevel = 'info';
+  _aslWarns = 0; _aslErrs = 0; aslUpdateCounters();
   _aslFastUntil = Date.now() + 20000;
   document.getElementById('asl-log').innerHTML = '<div class="muted">Starting\u2026</div>';
   stopAslUpdatePolling();

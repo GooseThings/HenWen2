@@ -13554,12 +13554,16 @@ _ASL_LOG_WARN_RE = re.compile(
     r"keeping old config file|configuration file .* (kept|modified)|obsolete", re.I)
 
 
-def classify_asl_update_lines(raw_lines):
+def classify_asl_update_lines(raw_lines, prev="info"):
     """[(level, text)] where level is info|warn|error|ok. The script's own
     lines carry an explicit [LEVEL]; apt/dpkg's pass-through output is
     matched by pattern, and the indented continuation lines the script prints
-    under a WARN/ERROR line inherit that line's level."""
-    out, prev = [], "info"
+    under a WARN/ERROR line inherit that line's level. `prev` is the level of
+    the line before raw_lines[0], so a continuation block split across two
+    log polls keeps its heading's level."""
+    out = []
+    if prev not in ("info", "warn", "error", "ok"):
+        prev = "info"
     for text in raw_lines:
         text = text.rstrip("\r")
         m = _ASL_LOG_PREFIX_RE.match(text)
@@ -13763,6 +13767,28 @@ def _asl_node_activity():
     return {"links": links, "keyed": keyed}
 
 
+def _asl_log_mtime():
+    try:
+        return os.path.getmtime(ASL_UPDATE_LOG_PATH)
+    except OSError:
+        return None
+
+
+def _asl_refresh_after_install(state, running):
+    """The saved state still describes the packages from before the last
+    install until something re-reads them. Once a run has finished (its log
+    was written after the last check), re-read apt's state without an
+    apt-get update -- the lists are the ones the install just used. Runs in
+    the background; the check lock makes repeated polls a no-op."""
+    if running or _asl_checking:
+        return
+    mtime = _asl_log_mtime()
+    if mtime is None or mtime <= (state.get("checked_at") or 0):
+        return
+    threading.Thread(target=lambda: _asl_check_for_updates(refresh=False),
+                     name="asl-update-recheck", daemon=True).start()
+
+
 def _asl_last_result():
     """SUCCESS / FAILED / None from the tail of the last run's log."""
     try:
@@ -13781,10 +13807,12 @@ def api_asl_update_status():
     if session.get('role') != 'owner':
         return jsonify({"error": "Owner access required"}), 403
     state = _asl_load_state()
+    running = _asl_upgrade_running()
+    _asl_refresh_after_install(state, running)
     return jsonify({
         "state": state,
         "checking": _asl_checking,
-        "running": _asl_upgrade_running(),
+        "running": running,
         "last_result": _asl_last_result(),
         "next_check": (state.get("checked_at") or 0) + ASL_UPDATE_POLL_INTERVAL
                       if state.get("checked_at") else None,
@@ -13869,15 +13897,22 @@ def api_asl_update_log():
         offset = max(0, int(request.args.get("offset", 0)))
     except ValueError:
         offset = 0
+    prev = request.args.get("prev", "info")
     running = _asl_upgrade_running()
     try:
-        size = os.path.getsize(ASL_UPDATE_LOG_PATH)
+        st = os.stat(ASL_UPDATE_LOG_PATH)
     except OSError:
         return jsonify({"exists": False, "lines": [], "offset": 0, "running": running,
-                        "result": None, "reset": False})
-    reset = offset > size
+                        "result": None, "reset": False, "run": None})
+    size = st.st_size
+    # Each run moves the old log to .1 and creates a new file, so the inode
+    # identifies the run: a size check alone misses a new run that has
+    # already grown past the caller's old offset.
+    run = str(st.st_ino)
+    reset = offset > size or (request.args.get("run") not in (None, "", run))
     if reset:
         offset = 0
+        prev = "info"
     with open(ASL_UPDATE_LOG_PATH, "rb") as f:
         f.seek(offset)
         chunk = f.read(ASL_UPDATE_LOG_CHUNK)
@@ -13885,8 +13920,8 @@ def api_asl_update_log():
         cut = chunk.rfind(b"\n")
         chunk = chunk[:cut + 1] if cut >= 0 else b""
     text = chunk.decode("utf-8", "replace")
-    lines = classify_asl_update_lines(text.splitlines())
-    return jsonify({"exists": True, "reset": reset, "offset": offset + len(chunk),
+    lines = classify_asl_update_lines(text.splitlines(), prev)
+    return jsonify({"exists": True, "reset": reset, "offset": offset + len(chunk), "run": run,
                     "size": size, "running": running, "result": _asl_last_result(),
                     "lines": [{"level": lv, "text": tx} for lv, tx in lines]})
 

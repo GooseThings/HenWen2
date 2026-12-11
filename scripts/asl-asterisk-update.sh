@@ -107,6 +107,14 @@ do_install() {
 
     # --- what will change ---------------------------------------------------
     sim=$(apt-get -s install --only-upgrade $pkgs 2>&1)
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        # Unmet dependencies, a held package, a broken list: apt can't plan
+        # the upgrade. Zero "Inst" lines here does not mean "up to date".
+        say ERROR "apt-get could not plan the upgrade (exit status $rc):"
+        echo "$sim" | tail -n 25 | sed 's/^/        /'
+        return 1
+    fi
     n=$(echo "$sim" | grep -c '^Inst ')
     if [ "$n" -eq 0 ]; then
         say INFO "Already up to date - nothing to install."

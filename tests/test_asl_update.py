@@ -90,6 +90,12 @@ class TestLineClassification:
         ])
         assert lv == ["warn", "warn", "info", "info"]
 
+    def test_prev_level_carries_into_continuations(self):
+        assert [lv for lv, _ in app.classify_asl_update_lines(
+            ["        /etc/asterisk/rpt.conf.dpkg-dist"], "warn")] == ["warn"]
+        assert [lv for lv, _ in app.classify_asl_update_lines(
+            ["        x"], "bogus")] == ["info"]
+
     def test_result_markers(self):
         assert self.levels(["=== RESULT: SUCCESS ===", "=== RESULT: FAILED ==="]) == ["ok", "error"]
 
@@ -268,6 +274,55 @@ class TestLogRoute:
         d = client.get("/api/asl-update/log?offset=99999").get_json()
         assert d["reset"] is True and len(d["lines"]) == 1
 
+    def test_new_run_longer_than_old_offset_is_still_reset(self, client, logfile):
+        """A new run that already grew past this tab's offset: only the run
+        id (the file's inode) can tell it apart."""
+        logfile.write_text("[10:00:00] [INFO] old run\n")
+        d = client.get("/api/asl-update/log").get_json()
+        old_run = d["run"]
+        logfile.rename(str(logfile) + ".1")
+        logfile.write_text("".join(f"[10:00:{i:02d}] [INFO] new line {i}\n" for i in range(20)))
+        d2 = client.get(f"/api/asl-update/log?offset={d['offset']}&run={old_run}").get_json()
+        assert d2["run"] != old_run and d2["reset"] is True
+        assert d2["lines"][0]["text"].endswith("new line 0") and len(d2["lines"]) == 20
+
+    def test_continuation_keeps_level_across_polls(self, client, logfile):
+        logfile.write_text("[10:00:00] [WARN] kept configs:\n")
+        d = client.get("/api/asl-update/log").get_json()
+        assert d["lines"][-1]["level"] == "warn"
+        with open(logfile, "a") as f:
+            f.write("        /etc/asterisk/rpt.conf\n")
+        d2 = client.get(f"/api/asl-update/log?offset={d['offset']}&run={d['run']}&prev=warn").get_json()
+        assert [l["level"] for l in d2["lines"]] == ["warn"]
+
+
+class TestRefreshAfterInstall:
+    def _spy(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(app, "_asl_check_for_updates", lambda refresh=True: calls.append(refresh))
+
+        class SyncThread:
+            def __init__(self, target, **kw): self.target = target
+            def start(self): self.target()
+
+        monkeypatch.setattr(app.threading, "Thread", SyncThread)
+        return calls
+
+    def test_finished_run_newer_than_check_rereads_without_apt_update(self, monkeypatch):
+        calls = self._spy(monkeypatch)
+        monkeypatch.setattr(app, "_asl_log_mtime", lambda: 2000.0)
+        app._asl_refresh_after_install({"checked_at": 1000.0}, running=False)
+        assert calls == [False]
+
+    def test_no_reread_while_running_or_when_check_is_newer(self, monkeypatch):
+        calls = self._spy(monkeypatch)
+        monkeypatch.setattr(app, "_asl_log_mtime", lambda: 2000.0)
+        app._asl_refresh_after_install({"checked_at": 1000.0}, running=True)
+        app._asl_refresh_after_install({"checked_at": 3000.0}, running=False)
+        monkeypatch.setattr(app, "_asl_log_mtime", lambda: None)
+        app._asl_refresh_after_install({"checked_at": 1000.0}, running=False)
+        assert calls == []
+
 
 def test_sudoers_rule_matches_install_argv():
     """provision-sudoers.sh must allow exactly the argv the install route
@@ -290,3 +345,13 @@ def test_config_backup_excludes_henwen_secrets():
     for pat in ("--exclude='henwen*.db*'", "--exclude='henwen*.secret'",
                 "--exclude='henwen-sip-users*.conf'"):
         assert pat in script
+
+
+def test_install_fails_when_apt_cannot_plan_the_upgrade():
+    """Zero Inst lines from a failed `apt-get -s` is not "up to date"."""
+    import os
+    root = os.path.join(os.path.dirname(__file__), "..")
+    script = open(os.path.join(root, "scripts", "asl-asterisk-update.sh")).read()
+    sim = script.index('sim=$(apt-get -s install')
+    assert script.index('rc=$?', sim) < script.index("grep -c '^Inst '", sim)
+    assert "could not plan the upgrade" in script
