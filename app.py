@@ -18813,14 +18813,12 @@ def _node_active(node: str) -> bool:
 
 
 def _connector_do_connect(local: str, target: str, disconnect_first: bool = False,
-                          skip_permanent: bool = False):
+                          skip_permanent: bool = False, preserve=()):
     """Connect target to local. If disconnect_first, drop existing links on
-    local before connecting: either all of them (ilink 6, same pattern as the
-    manual "Connect / Disconnect" panel's disconnect_first option in
-    /api/ami/connect), or — if skip_permanent — only the ones not marked
-    permanent, disconnected individually with ilink 11 (not ilink 1 — see
-    api_status_disconnect's docstring; ilink 1 silently no-ops on a link
-    app_rpt considers permanent) so permanent links are left alone.
+    local before connecting: either all of them, or — if skip_permanent —
+    only the ones not marked permanent. Both disconnect each peer with
+    ilink 11, not ilink 1 or a bare ilink 6: see api_status_disconnect's
+    docstring; those silently no-op on a link app_rpt considers permanent.
 
     "Permanent" here means this app has the link recorded as such in
     _kiosk_temp_conns (set only when a user explicitly checks Permanent at
@@ -18831,8 +18829,15 @@ def _connector_do_connect(local: str, target: str, disconnect_first: bool = Fals
     ilink 11 (rather than 1) for that disconnect matters precisely because
     such a link might actually be permanent in app_rpt despite being
     untracked here — ilink 1 would silently fail to drop it.
+
+    `preserve` is a set of peers the disconnect pass must leave alone in
+    both modes: the targets other enabled connectors on this same local node
+    currently hold in state 'connected' (see _connector_sibling_links()).
+    Without it, two connectors that build one multi-node net only work if
+    the disconnect-all one happens to fire first (issue #35).
     """
-    def _cmd(ami, ln=local, tn=target, disc=disconnect_first, skip=skip_permanent):
+    def _cmd(ami, ln=local, tn=target, disc=disconnect_first, skip=skip_permanent,
+             keep=frozenset(preserve)):
         if disc:
             cached    = _ami_cache.get(ln) or {}
             connected = list(cached.get("connected", []))
@@ -18841,7 +18846,8 @@ def _connector_do_connect(local: str, target: str, disconnect_first: bool = Fals
                     perm_peers = {pn for (l, pn), info in _kiosk_temp_conns.items()
                                  if l == ln and info.get('permanent')}
                 to_drop = [pn for pn in connected
-                           if pn not in perm_peers and not _sip_session_link(pn)]
+                           if pn not in perm_peers and pn not in keep
+                           and not _sip_session_link(pn)]
                 log("INFO", f"[CONNECTOR] Disconnecting {len(to_drop)} non-permanent "
                             f"node(s) on {ln} before scheduled connect to {tn} "
                             f"(preserving {len(connected) - len(to_drop)} permanent)")
@@ -18861,9 +18867,14 @@ def _connector_do_connect(local: str, target: str, disconnect_first: bool = Fals
                 # link too, and `ilink 11` would end a listener's call. In
                 # 2.0 every listener is one of these, so "disconnect all" has
                 # to mean "all *nodes*" -- playbook risk 3.
-                to_drop = [pn for pn in connected if not _sip_session_link(pn)]
+                to_drop = [pn for pn in connected
+                           if pn not in keep and not _sip_session_link(pn)]
                 log("INFO", f"[CONNECTOR] Disconnecting all {len(to_drop)} node(s) on {ln} "
                             f"before scheduled connect to {tn}")
+            kept = sorted(pn for pn in connected if pn in keep)
+            if kept:
+                log("INFO", f"[CONNECTOR] Keeping {', '.join(kept)} on {ln}: "
+                            f"held by another Smart Connector")
             for peer in to_drop:
                 result = ami.rpt_cmd(ln, f"ilink 11 {peer}")
                 if not result.get("success", True):
@@ -18884,6 +18895,18 @@ def _connector_do_disconnect(local: str, target: str):
     def _cmd(ami, ln=local, tn=target):
         return ami.rpt_cmd(ln, f"ilink 11 {tn}")
     return ami_send_command(_cmd)
+
+
+def _connector_sibling_links(db, cid, local: str) -> set:
+    """Targets that other enabled connectors on `local` currently hold in
+    state 'connected'. A disconnect-all-first connector leaves these up, so
+    two connectors building one net don't depend on firing order (#35).
+    The sibling still ends its own link on its idle timeout, as before."""
+    rows = db.execute(
+        "SELECT target_node FROM connectors WHERE enabled=1 AND state='connected' "
+        "AND local_node=? AND id<>?", (local, cid)
+    ).fetchall()
+    return {str(r["target_node"]) for r in rows if r["target_node"]}
 
 
 def _connector_link_present(local: str, target: str) -> bool:
@@ -19053,9 +19076,12 @@ def _run_connectors():
                 # retries) before it ever actually got to connect.
                 onetime = (row["schedule_type"] or "daily") == "onetime"
                 try:
+                    disc_first = bool(row["disconnect_all_first"])
                     result = _connector_do_connect(local, target,
-                                                   disconnect_first=bool(row["disconnect_all_first"]),
-                                                   skip_permanent=bool(row["disconnect_skip_permanent"]))
+                                                   disconnect_first=disc_first,
+                                                   skip_permanent=bool(row["disconnect_skip_permanent"]),
+                                                   preserve=(_connector_sibling_links(db, cid, local)
+                                                             if disc_first else ()))
                     if not result.get("success", True):
                         raise RuntimeError(
                             f"ilink 3 rejected by Asterisk: {result.get('raw', '')[:120]}"
