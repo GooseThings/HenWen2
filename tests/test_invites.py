@@ -250,3 +250,44 @@ class TestAcceptInvitePageRejectsBadTokens:
         client.get("/logout")
         get_resp = client.get(f"/accept-invite?token={token}")
         assert b"Invalid or Expired" in get_resp.data
+
+
+class TestInviteExpiryChoice:
+    def _owner(self, client, create_user):
+        create_user("owner1", role="owner")
+        _login(client, "owner1")
+
+    def test_default_is_one_day(self, client, create_user):
+        self._owner(client, create_user)
+        resp = _create_invite(client)
+        assert resp.get_json()["expires_in_hours"] == 24
+        row = app.get_db().execute("SELECT created_at, expires_at FROM invites").fetchone()
+        assert row["expires_at"] - row["created_at"] == pytest.approx(86400)
+
+    @pytest.mark.parametrize("choice,days", [("1d", 1), ("3d", 3), ("7d", 7), ("30d", 30)])
+    def test_each_choice_sets_its_ttl(self, client, create_user, choice, days):
+        self._owner(client, create_user)
+        resp = client.post("/api/invites", json={"role": "user", "expires_in": choice})
+        assert resp.status_code == 200
+        assert resp.get_json()["expires_in_hours"] == days * 24
+        row = app.get_db().execute("SELECT created_at, expires_at FROM invites").fetchone()
+        assert row["expires_at"] - row["created_at"] == pytest.approx(days * 86400)
+
+    def test_unknown_choice_is_rejected(self, client, create_user):
+        self._owner(client, create_user)
+        resp = client.post("/api/invites", json={"role": "user", "expires_in": "90d"})
+        assert resp.status_code == 400
+        assert app.get_db().execute("SELECT COUNT(*) c FROM invites").fetchone()["c"] == 0
+
+    def test_never_expiring_invite_survives_prune_and_still_works(self, client, create_user):
+        self._owner(client, create_user)
+        resp = client.post("/api/invites", json={"role": "user", "expires_in": "never"})
+        assert resp.get_json()["expires_in_hours"] is None
+        token = _token_from(resp)
+        listed = client.get("/api/invites").get_json()["invites"]
+        assert len(listed) == 1 and listed[0]["expires_at"] is None
+        app._prune_invites(app.get_db())
+        assert app.get_db().execute("SELECT COUNT(*) c FROM invites").fetchone()["c"] == 1
+        client.get("/logout")
+        get_resp = client.get(f"/accept-invite?token={token}")
+        assert b"Invalid or Expired" not in get_resp.data
