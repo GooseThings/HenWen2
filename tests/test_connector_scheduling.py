@@ -459,7 +459,7 @@ class TestDisconnectAllPreservesSiblingConnectors:
         monkeypatch.setattr(app, "ami_send_command", lambda fn: fn(Ami()))
         monkeypatch.setitem(app._ami_cache, "643930", {"connected": connected})
         monkeypatch.setattr(app.time, "sleep", lambda s: None)
-        monkeypatch.setattr(app, "_sip_session_link", lambda pn: False)
+        monkeypatch.setattr(app, "_sip_session_link", lambda pn, node=None: False)
         monkeypatch.setattr(app, "_node_active", lambda node: False)
         return sent
 

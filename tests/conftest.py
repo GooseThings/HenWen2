@@ -94,8 +94,10 @@ def _fresh_session_callsigns():
     whole process; without this, one test's accounts would make another
     test's peer look like a session link."""
     henwen_app._sip_session_callsigns.cache_clear()
+    henwen_app._sip_live_reset()
     yield
     henwen_app._sip_session_callsigns.cache_clear()
+    henwen_app._sip_live_reset()
 
 
 @pytest.fixture(autouse=True)
