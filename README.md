@@ -20,8 +20,8 @@ itself, and keys up with push-to-talk. Accounts without a callsign keep the
 
 - **Node management:** connect/disconnect/monitor, Smart Connector schedules, DTMF macros and schedules, node access lists
 - **Audio:** Listen and push-to-talk over one call per user (listen-only accounts and optional guest listeners can't transmit), recording, Broadcastify/YouTube relay, scheduled and TTS announcements, NWS alerts
-- **Status Board:** full-screen kiosk with a live map, no login needed to view
-- **Accounts:** Owner/Superuser/Admin/Kiosk roles, 2FA, per-user SIP credentials
+- **Status Board:** full-screen kiosk with a live map, no login needed to view; warns everyone while parrot mode is on
+- **Accounts:** Owner/Superuser/Admin/Kiosk roles, 2FA, per-user SIP credentials, a login log
 
 ## Requirements
 
