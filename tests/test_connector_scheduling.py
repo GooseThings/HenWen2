@@ -441,3 +441,72 @@ class TestManualConnectReEnables:
         row = app.get_db().execute("SELECT * FROM connectors WHERE id=?", (cid,)).fetchone()
         assert row["state"] == "waiting"
         assert row["enabled"] == 1
+
+
+class TestDisconnectAllPreservesSiblingConnectors:
+    """Issue #35: two connectors on one local node that build a multi-node
+    net must not depend on firing order. A disconnect-all-first connector
+    leaves the links other enabled connectors hold in 'connected' alone."""
+
+    def _capture(self, monkeypatch, connected):
+        sent = []
+
+        class Ami:
+            def rpt_cmd(self, node, cmd):
+                sent.append(cmd)
+                return {"success": True}
+
+        monkeypatch.setattr(app, "ami_send_command", lambda fn: fn(Ami()))
+        monkeypatch.setitem(app._ami_cache, "643930", {"connected": connected})
+        monkeypatch.setattr(app.time, "sleep", lambda s: None)
+        monkeypatch.setattr(app, "_sip_session_link", lambda pn: False)
+        monkeypatch.setattr(app, "_node_active", lambda node: False)
+        return sent
+
+    def _msu_net(self, db, sibling_state="connected", sibling_enabled=1):
+        sib = _insert_connector(db, name="MSU Net", local_node="643930", target_node="27664",
+                                connect_time="14:29", state=sibling_state,
+                                enabled=sibling_enabled)
+        cid = _insert_connector(db, name="W8CSO link", local_node="643930",
+                                target_node="64549", disconnect_all_first=1)
+        return sib, cid
+
+    def test_late_disconnect_all_keeps_sibling_link(self, fresh_db, monkeypatch):
+        sent = self._capture(monkeypatch, ["27664", "2000"])
+        self._msu_net(fresh_db)
+        _patch_now(monkeypatch, AT_1430)
+        app._run_connectors()
+        assert sent == ["ilink 11 2000", "ilink 3 64549"]
+
+    def test_preserve_permanent_mode_keeps_sibling_link_too(self, fresh_db, monkeypatch):
+        sent = self._capture(monkeypatch, ["27664", "2000"])
+        _sib, cid = self._msu_net(fresh_db)
+        fresh_db.execute("UPDATE connectors SET disconnect_skip_permanent=1 WHERE id=?", (cid,))
+        fresh_db.commit()
+        _patch_now(monkeypatch, AT_1430)
+        app._run_connectors()
+        assert sent == ["ilink 11 2000", "ilink 3 64549"]
+
+    def test_sibling_not_connected_is_not_protected(self, fresh_db, monkeypatch):
+        sent = self._capture(monkeypatch, ["27664"])
+        self._msu_net(fresh_db, sibling_state="idle")
+        _patch_now(monkeypatch, AT_1430)
+        app._run_connectors()
+        assert sent == ["ilink 11 27664", "ilink 3 64549"]
+
+    def test_disabled_sibling_is_not_protected(self, fresh_db, monkeypatch):
+        sent = self._capture(monkeypatch, ["27664"])
+        self._msu_net(fresh_db, sibling_enabled=0)
+        _patch_now(monkeypatch, AT_1430)
+        app._run_connectors()
+        assert sent == ["ilink 11 27664", "ilink 3 64549"]
+
+    def test_sibling_on_another_local_node_is_not_protected(self, fresh_db, monkeypatch):
+        sent = self._capture(monkeypatch, ["27664"])
+        _insert_connector(fresh_db, name="Other", local_node="643931", target_node="27664",
+                          state="connected")
+        _insert_connector(fresh_db, name="W8CSO link", local_node="643930",
+                          target_node="64549", disconnect_all_first=1)
+        _patch_now(monkeypatch, AT_1430)
+        app._run_connectors()
+        assert sent == ["ilink 11 27664", "ilink 3 64549"]
