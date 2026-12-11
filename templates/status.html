@@ -8694,7 +8694,7 @@ function _startListen(manual) {
   apiFetch('/api/audio/session' + (manual === true ? '?manual=1' : ''))
     .then(function(r) {
       if (attempt !== _listenAttempt) return null;   /* stopped meanwhile */
-      _listenServerHeard = true;
+      _listenHeardNode();
       if (r.status === 401) {
         if (_listenStartTimer) { clearTimeout(_listenStartTimer); _listenStartTimer = null; }
         _listenSetBtn('<svg class="icon"><use href="#icon-headphones"></use></svg> Listen', '', false);
@@ -8704,7 +8704,7 @@ function _startListen(manual) {
       return r.ok ? r.json() : {};
     })
     .then(function(d) {
-      if (!d) return;   /* 401 already handled above */
+      if (!d || attempt !== _listenAttempt) return;   /* 401 handled above, or stopped while the body loaded */
       window._audioSessionNoTx = !!(d.listen_only || d.identity === 'anonymous');
       _txUpdateBtn();
       if (d.kicked) {
@@ -8770,13 +8770,26 @@ function _listenNodeUnreachable() {
   sbToast('Lost connection to the node. Audio will reconnect when it can reach the node again.', false);
 }
 
+/* The node answered a setup request. It is reachable, so the retry has
+   done its job: what follows (a call, the stream, a kick, a login prompt,
+   a refusal) is a normal outcome with its own handling, and a refusal must
+   not be retried on every board poll. A later outage arms a fresh one. */
+function _listenHeardNode() {
+  _listenServerHeard = true;
+  _listenRetry = null;
+}
+
 /* Called after each successful board poll, i.e. whenever the node is
    reachable again (the poll also runs on regained visibility and on the
    browser's 'online' event). */
 function _listenRetryCheck() {
   if (!_listenRetry) return;
   if (_listenActive) { _listenRetry = null; return; }
-  if (_listenStartTimer || (window._sip && _sip.session)) return;   /* an attempt is in flight */
+  /* An attempt is in flight: the startup watchdog is running, or a SIP
+     call is being set up (connectTimer is set before the library, mic,
+     socket and registration; _sipTeardown() clears all three). */
+  if (_listenStartTimer ||
+      (window._sip && (_sip.connectTimer || _sip.ua || _sip.session))) return;
   var age = Date.now() - _listenRetry.since;
   if (age > _LISTEN_RETRY_WINDOW_MS || _listenRetry.tries >= _LISTEN_RETRY_MAX) {
     _listenRetry = null;
@@ -8801,7 +8814,7 @@ function _startListenLegacy(audio, node) {
   apiFetch('/api/audio/check/' + node)
     .then(function(r) {
       if (attempt !== _listenAttempt) return null;   /* stopped meanwhile */
-      _listenServerHeard = true;
+      _listenHeardNode();
       if (r.status === 401) {
         if (_listenStartTimer) { clearTimeout(_listenStartTimer); _listenStartTimer = null; }
         _listenSetBtn('<svg class="icon"><use href="#icon-headphones"></use></svg> Listen', '', false);
@@ -8811,7 +8824,7 @@ function _startListenLegacy(audio, node) {
       return r.json();
     })
     .then(function(d) {
-      if (!d) return;   /* 401 already handled above */
+      if (!d || attempt !== _listenAttempt) return;   /* 401 handled above, or stopped while the body loaded */
       if (!d.ok) {
         if (_listenStartTimer) { clearTimeout(_listenStartTimer); _listenStartTimer = null; }
         _listenSetBtn('<svg class="icon"><use href="#icon-headphones"></use></svg> Listen', '', false);
