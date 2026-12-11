@@ -6,10 +6,11 @@ import pytest
 import app
 
 
-def _row(name, context, uniqueid="1700000000.1"):
+def _row(name, context, node="643930", app_="Rpt", exten=None, uniqueid="1700000000.1"):
     # name!context!exten!priority!state!app!data!callerid!accountcode!
     # peeraccount!amaflags!duration!bridgeid!uniqueid
-    return f"{name}!{context}!643930!3!Up!Rpt!643930,P,X!!!!3!42!!{uniqueid}"
+    exten = node if exten is None else exten
+    return f"{name}!{context}!{exten}!3!Up!{app_}!{node},P,X!!!!3!42!!{uniqueid}"
 
 
 class _FakeAMI:
@@ -34,13 +35,17 @@ class TestListingParse:
     def test_context_and_channel_name_both_identify_a_call(self):
         lines = [
             _row("PJSIP/henwen-u-n8gmz-0000001a", "henwen-u-n8gmz"),
-            _row("Local/2643930@x-00000001;2", "henwen-u-k8diy"),     # headless test call
-            _row("PJSIP/henwen-u-wo8e-0000001b", "rpt-something"),   # left its context
+            _row("Local/2643930@x-00000001;2", "henwen-u-k8diy", node="1999"),  # headless test call
+            _row("PJSIP/henwen-u-wo8e-0000001b", "rpt-something", app_="Wait", exten="s"),
             _row("IAX2/643930-1234", "radio-secure"),
             _row("PJSIP/henwen-listener-00000002", "henwen-listener"),
             "short!row",
         ]
-        assert app._sip_live_call_callsigns(lines) == {"N8GMZ", "K8DIY", "WO8E"}
+        # The live row, verbatim from 643930 (2026-12-11).
+        lines.append("PJSIP/henwen-u-ke8wnv-00000101!henwen-u-ke8wnv!643930!2!Up!Rpt!"
+                     "643930,P,KE8WNV!0!!!3!4151!!1797014461.7767")
+        assert app._sip_live_call_callsigns(lines) == {
+            ("N8GMZ", "643930"), ("K8DIY", "1999"), ("WO8E", ""), ("KE8WNV", "643930")}
 
 
 class TestClassification:
@@ -73,11 +78,29 @@ class TestClassification:
         assert app._sip_live_verdict("NT0Y", now=1001.0) is False
         assert app._sip_live_verdict("NT0Y", now=1000.0 + app.SIP_LIVE_TRUST_SEC + 1) is None
 
-    def test_failed_listing_keeps_the_name_fallback(self, provisioned):
+    def test_failed_listing_is_raised_and_keeps_the_name_fallback(self, provisioned):
+        # Raised so the poll loop drops the AMI connection: a timed-out reply
+        # arriving late would otherwise be read as the next node status.
         ami = _FakeAMI(fail=True)
-        assert not app._sip_live_maybe_refresh(ami, "643930", ["NT0Y"])
+        with pytest.raises(ConnectionError):
+            app._sip_live_maybe_refresh(ami, "643930", ["NT0Y"])
         assert ami.calls == 1
         assert app._sip_session_link("NT0Y")
+
+    def test_a_call_on_one_node_does_not_classify_another(self, provisioned):
+        # N8GMZ listens on 643930; an IAX link named N8GMZ on 1999 is a node.
+        ami = _FakeAMI([_row("PJSIP/henwen-u-n8gmz-0000001a", "henwen-u-n8gmz")])
+        app._sip_live_maybe_refresh(ami, "643930", ["N8GMZ"])
+        app._sip_live_maybe_refresh(ami, "1999", ["N8GMZ"])
+        assert app._sip_session_link("N8GMZ", "643930")
+        assert not app._sip_session_link("N8GMZ", "1999")
+        assert app._sip_session_link("N8GMZ")        # no node: any node
+
+    def test_a_call_with_no_node_matches_any_node(self, provisioned):
+        ami = _FakeAMI([_row("PJSIP/henwen-u-n8gmz-0000001a", "henwen-u-n8gmz",
+                             app_="Wait", exten="s")])
+        app._sip_live_maybe_refresh(ami, "1999", ["N8GMZ"])
+        assert app._sip_session_link("N8GMZ", "1999")
 
 
 class TestRefreshCost:

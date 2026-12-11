@@ -3383,12 +3383,12 @@ def _poll_loop():
                             # history (who listened is worth knowing) but never
                             # pushed as a "Node Connected" alert -- in 2.0 that
                             # would be one notification per Listen press.
-                            if not _sip_session_link(peer):
+                            if not _sip_session_link(peer, node_str):
                                 _alert_events.append(("connect", node_str, peer))
                         for peer in prev_est - all_set:
                             # Was established before and has now fully gone
                             _conn_closes.append((node_str, peer))
-                            if not _sip_session_link(peer):
+                            if not _sip_session_link(peer, node_str):
                                 _alert_events.append(("disconnect", node_str, peer))
                             with _kiosk_temp_lock:
                                 _kiosk_temp_conns.pop((node_str, peer), None)
@@ -8670,7 +8670,7 @@ def api_status_board():
             # is in no node database, so lookup_node() would only come back
             # empty (after an allmondb miss). Label it instead of leaving the
             # kiosk's callsign slot showing a bare dash.
-            is_session = _sip_session_link(cn)
+            is_session = _sip_session_link(cn, node_str_local)
             cn_info    = {} if is_session else lookup_node(cn)
             cn_loc     = cn_info.get("location", "")
             cn_coords  = _geocode_nonblocking(cn_loc) if cn_loc else None
@@ -8986,7 +8986,7 @@ def api_status_connect():
     # listening, not a node they linked -- it must not count against the
     # one-at-a-time rule or a user-role account could never connect a node
     # while listening. Same exclusion the Smart Connector applies.
-    if caller_role == 'user' and any(not _sip_session_link(p)
+    if caller_role == 'user' and any(not _sip_session_link(p, local_node)
                                      for p in get_cached_status(local_node).get('connected', [])):
         return jsonify({"error": "Only one connection at a time is allowed for your account. Disconnect the current node first."}), 403
     permanent   = bool(data.get("permanent", False)) and caller_role in ('admin', 'superuser', 'owner')
@@ -9061,7 +9061,7 @@ def api_status_disconnect():
         # Not a node: a HenWen listener's link is named by its callsign.
         if _anon_listen_link(remote_node):
             return _disconnect_anon_listeners(local_node)
-        if _CALLSIGN_RE.match(remote_node.upper()) and _sip_session_link(remote_node):
+        if _CALLSIGN_RE.match(remote_node.upper()) and _sip_session_link(remote_node, local_node):
             return _disconnect_sip_listener(local_node, remote_node.upper())
         return jsonify({"error": "Invalid remote_node"}), 400
     # User/kiosk accounts may not tear down a link that Smart Connector is
@@ -16316,15 +16316,18 @@ SIP_LIVE_TRUST_SEC   = 30    # a listing older than this proves nothing
 SIP_LIVE_GRACE_SEC   = 120   # a call seen this recently still counts (its link
                              # outlives the channel by a poll or two at hangup)
 _sip_live_lock = threading.Lock()
-_sip_live_seen = {}          # CALLSIGN -> last time a live call was seen
+_sip_live_seen = {}          # (CALLSIGN, node) -> last time a live call was seen
 _sip_live_state = {"ok_ts": 0.0, "checked_ts": 0.0}
 _sip_live_linked = {}        # node -> provisioned-callsign links seen last cycle
 
 
 def _sip_live_call_callsigns(lines):
-    """Callsigns with a live session call in `core show channels concise`
-    output: a channel in an account's henwen-u-<cs> context (any technology,
-    so a Local/ test call counts too) or named PJSIP/henwen-u-<cs>-*."""
+    """(callsign, node) for every live session call in `core show channels
+    concise` output: a channel in an account's henwen-u-<cs> context (any
+    technology, so a Local/ test call counts too) or named
+    PJSIP/henwen-u-<cs>-*. The node is Rpt()'s first argument
+    ("643930,P,N8GMZ"), else the extension; '' when neither is a node
+    number, which then matches any node."""
     out = set()
     for line in lines:
         parts = line.split('!')
@@ -16332,20 +16335,24 @@ def _sip_live_call_callsigns(lines):
             continue
         m = _SIP_CONTEXT_RE.match(parts[1].strip())
         cs = m.group(1).upper() if m else _sip_channel_callsign(parts[0].strip())
-        if cs:
-            out.add(cs)
+        if not cs:
+            continue
+        node = parts[6].split(',')[0].strip() if parts[5].strip() == 'Rpt' else ''
+        if not node.isdigit():
+            node = parts[2].strip() if parts[2].strip().isdigit() else ''
+        out.add((cs, node))
     return out
 
 
-def _sip_live_record(callsigns, now=None):
-    """Store one successful listing."""
+def _sip_live_record(calls, now=None):
+    """Store one successful listing: (callsign, node) pairs."""
     now = time.time() if now is None else now
     with _sip_live_lock:
-        for cs in callsigns:
-            _sip_live_seen[cs] = now
-        for cs, ts in list(_sip_live_seen.items()):
+        for key in calls:
+            _sip_live_seen[key] = now
+        for key, ts in list(_sip_live_seen.items()):
             if now - ts > SIP_LIVE_GRACE_SEC:
-                del _sip_live_seen[cs]
+                del _sip_live_seen[key]
         _sip_live_state["ok_ts"] = _sip_live_state["checked_ts"] = now
 
 
@@ -16356,15 +16363,20 @@ def _sip_live_reset():
         _sip_live_state["ok_ts"] = _sip_live_state["checked_ts"] = 0.0
 
 
-def _sip_live_verdict(callsign, now=None):
-    """True if this callsign's call was seen up recently, False if a recent
-    listing shows it is not, None when there is no recent listing to go by
-    (AMI trouble, or nothing has needed one yet)."""
+def _sip_live_verdict(callsign, node=None, now=None):
+    """True if this callsign's call into `node` (any node when None) was
+    seen up recently, False if a recent listing shows it is not, None when
+    there is no recent listing to go by (AMI trouble, or nothing has needed
+    one yet). Keyed by node so an account's call on one local node doesn't
+    make an IAX link of the same name on another node look like a
+    listener."""
     now = time.time() if now is None else now
     cs = str(callsign or '').upper()
+    node = None if node is None else str(node)
     with _sip_live_lock:
-        ts = _sip_live_seen.get(cs)
-        if ts is not None and now - ts <= SIP_LIVE_GRACE_SEC:
+        if any(c == cs and (node is None or n in ('', node))
+               and now - ts <= SIP_LIVE_GRACE_SEC
+               for (c, n), ts in _sip_live_seen.items()):
             return True
         if now - _sip_live_state["ok_ts"] <= SIP_LIVE_TRUST_SEC:
             return False
@@ -16378,8 +16390,13 @@ def _sip_live_maybe_refresh(ami, node, connected, now=None):
     not linked to this node last cycle or the last listing is older than
     SIP_LIVE_REFRESH_SEC, so the first cycle that sees a new link already
     knows what it is. Listing after the status read is safe: the channel
-    exists before app_rpt adds its link. A failed listing changes nothing,
-    and classification falls back to the name until one succeeds."""
+    exists before app_rpt adds its link.
+
+    A failed listing is raised, not swallowed: a timed-out reply would
+    otherwise arrive late and be read as the answer to the next command
+    (node status), so the poll loop's own handler has to drop the
+    connection. The classification cache is left as it was; with no recent
+    listing it falls back to the name until one succeeds."""
     now = time.time() if now is None else now
     provisioned = _sip_session_callsigns()
     ambiguous = {str(p).upper() for p in connected
@@ -16392,16 +16409,12 @@ def _sip_live_maybe_refresh(ami, node, connected, now=None):
         if not new and now - _sip_live_state["checked_ts"] < SIP_LIVE_REFRESH_SEC:
             return False
         _sip_live_state["checked_ts"] = now
-    try:
-        lines = ami.command('core show channels concise', log_level='DEBUG')
-    except Exception as e:
-        log('DEBUG', f"[SIP] Live-call listing failed: {e}")
-        return False
+    lines = ami.command('core show channels concise', log_level='DEBUG')
     _sip_live_record(_sip_live_call_callsigns(lines), now)
     return True
 
 
-def _sip_session_link(peer):
+def _sip_session_link(peer, node=None):
     """True for an app_rpt link that is a HenWen audio session rather than a
     node: the shared 1.x browser-TX link ("0HenWen-Web"), and every 2.0
     per-user link, which is named by the bare callsign (see sip_identity()).
@@ -16409,11 +16422,11 @@ def _sip_session_link(peer):
     The callsign alone can't decide it -- an IAX client (IAXRpt, DVSwitch
     Mobile) also links under a callsign -- so a letter-led name only counts
     when it is an account's provisioned callsign *and* that account's call
-    is up (_sip_live_verdict()). With no recent channel listing to go by,
-    the provisioned name alone decides, as it did before. A '0'-prefixed
-    name still counts too: that is 0HenWen-Web, and a 2.0 session placed
-    before the rename. A numeric peer is never a session; that would be a
-    node."""
+    into `node` (any node when None) is up (_sip_live_verdict()). With no
+    recent channel listing to go by, the provisioned name alone decides, as
+    it did before. A '0'-prefixed name still counts too: that is
+    0HenWen-Web, and a 2.0 session placed before the rename. A numeric peer
+    is never a session; that would be a node."""
     p = str(peer or '')
     if not p or p.isdigit():
         return False
@@ -16423,7 +16436,7 @@ def _sip_session_link(peer):
         return True
     if p.upper() not in _sip_session_callsigns():
         return False
-    live = _sip_live_verdict(p)
+    live = _sip_live_verdict(p, node)
     return True if live is None else live
 
 
@@ -19343,7 +19356,7 @@ def _connector_do_connect(local: str, target: str, disconnect_first: bool = Fals
                                  if l == ln and info.get('permanent')}
                 to_drop = [pn for pn in connected
                            if pn not in perm_peers and pn not in keep
-                           and not _sip_session_link(pn)]
+                           and not _sip_session_link(pn, ln)]
                 log("INFO", f"[CONNECTOR] Disconnecting {len(to_drop)} non-permanent "
                             f"node(s) on {ln} before scheduled connect to {tn} "
                             f"(preserving {len(connected) - len(to_drop)} permanent)")
@@ -19364,7 +19377,7 @@ def _connector_do_connect(local: str, target: str, disconnect_first: bool = Fals
                 # 2.0 every listener is one of these, so "disconnect all" has
                 # to mean "all *nodes*" -- playbook risk 3.
                 to_drop = [pn for pn in connected
-                           if pn not in keep and not _sip_session_link(pn)]
+                           if pn not in keep and not _sip_session_link(pn, ln)]
                 log("INFO", f"[CONNECTOR] Disconnecting all {len(to_drop)} node(s) on {ln} "
                             f"before scheduled connect to {tn}")
             kept = sorted(pn for pn in connected if pn in keep)
