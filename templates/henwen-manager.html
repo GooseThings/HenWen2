@@ -614,6 +614,8 @@ input:checked + .slider::before  { transform: translateX(16px); background: var(
 .asl-overlap { margin: 4px 0 14px; }
 #node-drift-bar { margin-bottom: 16px; }
 #node-drift-bar:empty { display: none; }
+#parrot-bar { margin-bottom: 16px; }
+#parrot-bar:empty { display: none; }
 
 .nav-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); margin-left: 6px; vertical-align: middle; }
 pre.codeblock { background: var(--bg3); padding: 12px; border-radius: 4px; font-size: 0.84rem; overflow-x: auto; font-family: var(--mono); white-space: pre; margin-bottom: 12px; }
@@ -732,6 +734,7 @@ pre.codeblock { background: var(--bg3); padding: 12px; border-radius: 4px; font-
 
     <div class="nav-section">Administration</div>
     <button class="nav-item" onclick="showPage('user-mgmt')">User Management</button>
+    <button class="nav-item" id="nav-login-log" onclick="showPage('login-log')">Login Log</button>
     <button class="nav-item" id="nav-node-access" onclick="showPage('node-access')">Node Access</button>
     <button class="nav-item" id="nav-asl-update" onclick="showPage('asl-update')">Asterisk Updates<span class="nav-dot" id="asl-update-dot" style="display:none" title="An Asterisk update is available"></span></button>
     <button class="nav-item" onclick="showPage('settings')">System Settings</button>
@@ -768,6 +771,7 @@ pre.codeblock { background: var(--bg3); padding: 12px; border-radius: 4px; font-
   <div id="asl-web-ui-scope-bar"></div>
   <!-- Settings that name a node rpt.conf no longer has (filled by checkNodeDrift) -->
   <div id="node-drift-bar"></div>
+  <div id="parrot-bar"></div>
 
   <!-- Dashboard -->
   <section class="page active" id="page-dashboard">
@@ -2002,6 +2006,27 @@ pre.codeblock { background: var(--bg3); padding: 12px; border-radius: 4px; font-
         <table class="tbl" id="chat-log-table">
           <thead><tr><th>User</th><th>Role</th><th>Message</th><th>Sent</th><th>Status</th><th>Actions</th></tr></thead>
           <tbody id="chat-log-tbody"><tr><td colspan="6" class="muted" style="padding:14px">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- Login Log (issue #38) -->
+  <section class="page" id="page-login-log">
+    <div class="page-title">Login Log</div>
+    <div class="page-sub">Owner-only. Every sign-in, failed attempt, 2FA step and logout, with the address it came from. A failed attempt on a name with no account shows <em>no such account</em> here; the login page itself never says so. <span id="login-log-retention"></span></div>
+    <div class="card">
+      <div class="card-header" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+        <h2>Recent Activity <span class="muted" id="login-log-summary" style="font-size:0.85rem;font-weight:normal"></span></h2>
+        <div class="btn-row">
+          <label style="font-size:0.85rem;display:flex;align-items:center;gap:6px"><input type="checkbox" id="login-log-failures" onchange="loginLogLoad()"> Failures only</label>
+          <button class="btn btn-sm" onclick="loginLogLoad()">Refresh</button>
+        </div>
+      </div>
+      <div class="card-body" style="padding:0;overflow-x:auto">
+        <table class="tbl" id="login-log-table">
+          <thead><tr><th>Time</th><th>Username</th><th>Result</th><th>Address</th><th>Via</th><th>Browser</th></tr></thead>
+          <tbody id="login-log-tbody"><tr><td colspan="6" class="muted" style="padding:14px">Loading…</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -3756,6 +3781,7 @@ function showPage(id) {
   else if (id === 'discord-relay')      discordRelayLoad();
   else if (id === 'irc-relay')          ircRelayLoad();
   else if (id === 'chat-log')           chatLogLoad();
+  else if (id === 'login-log')          loginLogLoad();
   else if (id === 'dtmf')             { populateDtmfNodeSelect(); }
   else if (id === 'node-id')          { nidRenderAddForm(); loadIdConfigs(); populateIdNodeSelect(); loadIdSounds(); }
   else if (id === 'node-access')      { loadNodeAccess(); }
@@ -6102,6 +6128,99 @@ async function chatLogDelete(id) {
   else alert((r.data && r.data.error) || 'Error deleting message');
 }
 
+/* ── Login Log (owner only, issue #38) ─────────────────────────────────────── */
+var _LOGIN_EVENT_LABELS = {
+  login:        ['Signed in',            'var(--green)'],
+  mfa_required: ['Password OK, 2FA asked', 'var(--text2)'],
+  failed:       ['Failed',               'var(--danger)'],
+  locked:       ['Refused: locked out',  'var(--danger)'],
+  mfa_failed:   ['Wrong 2FA code',       'var(--danger)'],
+  logout:       ['Signed out',           'var(--text2)']
+};
+var _LOGIN_VIA_LABELS = {form: 'Login page', api: 'Kiosk', '2fa-form': 'Login page (2FA)',
+                         '2fa-api': 'Kiosk (2FA)', setup: 'First-run setup'};
+
+function _loginLogBrowser(ua) {
+  if (!ua) return '';
+  var b = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox'
+        : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : '';
+  var os = /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iOS'
+         : /Windows/.test(ua) ? 'Windows' : /Mac OS X/.test(ua) ? 'macOS'
+         : /Linux/.test(ua) ? 'Linux' : '';
+  return (b || os) ? [b, os].filter(Boolean).join(' on ') : 'Other';
+}
+
+async function loginLogLoad() {
+  var tbody = document.getElementById('login-log-tbody');
+  var failures = document.getElementById('login-log-failures').checked;
+  var r = await api('/api/login-log' + (failures ? '?failures=1' : ''));
+  if (!r.ok) { tbody.innerHTML = '<tr><td colspan="6" class="muted" style="padding:14px">' + esc((r.data && r.data.error) || 'Error loading login log.') + '</td></tr>'; return; }
+  var d = r.data;
+  document.getElementById('login-log-retention').textContent =
+    'Kept ' + d.retention_days + ' days or ' + d.max_rows + ' entries, whichever is fewer.';
+  document.getElementById('login-log-summary').textContent =
+    d.failed_24h ? '— ' + d.failed_24h + ' failed in the last 24 hours' : '— no failures in the last 24 hours';
+  var rows = d.events || [];
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="muted" style="padding:14px">' + (failures ? 'No failed attempts.' : 'Nothing logged yet.') + '</td></tr>';
+    return;
+  }
+  tbody.innerHTML = rows.map(function(e) {
+    var lab = _LOGIN_EVENT_LABELS[e.event] || [e.event, 'var(--text2)'];
+    var name = esc(e.username || '');
+    if (!e.known && (e.event === 'failed')) name += ' <span class="muted" style="font-size:0.8rem">(no such account)</span>';
+    else if (e.account && e.account.toLowerCase() !== (e.username || '').toLowerCase()) name += ' <span class="muted" style="font-size:0.8rem">(' + esc(e.account) + ')</span>';
+    return '<tr>'
+      + '<td style="white-space:nowrap;color:var(--text2);font-size:0.82rem">' + esc(new Date(e.ts * 1000).toLocaleString()) + '</td>'
+      + '<td>' + name + '</td>'
+      + '<td style="color:' + lab[1] + '">' + esc(lab[0]) + '</td>'
+      + '<td style="font-family:var(--mono);font-size:0.82rem">' + esc(e.ip || '') + '</td>'
+      + '<td style="font-size:0.82rem">' + esc(_LOGIN_VIA_LABELS[e.via] || e.via || '') + '</td>'
+      + '<td style="font-size:0.82rem" title="' + esc(e.user_agent || '') + '">' + esc(_loginLogBrowser(e.user_agent)) + '</td>'
+      + '</tr>';
+  }).join('');
+}
+
+/* ── Parrot mode warning (issue #34) ───────────────────────────────────────
+   Parrot mode echoes every transmission back over the air. It's usually a
+   test someone forgot to turn off (cop 21), so every Manager page shows it
+   while it's on. Admin+ (all of Manager); cop 22 is admin-safe. */
+var _parrotTimer = null;
+async function checkParrot(refresh) {
+  var bar = document.getElementById('parrot-bar');
+  if (!bar) return;
+  var r = await api('/api/parrot-status' + (refresh ? '?refresh=1' : ''));
+  var nodes = (r.ok && r.data && r.data.nodes) || [];
+  if (!nodes.length) { bar.innerHTML = ''; return; }
+  bar.innerHTML = nodes.map(function(n) {
+    return '<div class="alert alert-warn" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">'
+      + '<span><strong>Parrot mode is on for node ' + esc(n) + '.</strong> Everything received is played back over the air. '
+      + 'If it was left on after a test, turn it off.</span>'
+      + '<button class="btn btn-sm btn-warn" onclick="disableParrot(' + esc(JSON.stringify(n)) + ', this)">Turn off (cop 22)</button>'
+      + '</div>';
+  }).join('');
+}
+
+async function disableParrot(node, btn) {
+  if (btn) { btn.disabled = true; btn.textContent = 'Turning off…'; }
+  var r = await api('/api/dtmf/cop', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({node: node, function: 22})
+  });
+  if (!r.ok) {
+    alert((r.data && r.data.error) || 'Could not turn parrot mode off');
+    if (btn) { btn.disabled = false; btn.textContent = 'Turn off (cop 22)'; }
+    return;
+  }
+  await checkParrot(true);
+  var bar = document.getElementById('parrot-bar');
+  if (bar && bar.innerHTML.indexOf('node ' + node + '.') !== -1) {
+    /* cop 22 can't turn off rpt.conf's always-on parrot = 1. */
+    bar.insertAdjacentHTML('beforeend', '<div class="alert alert-warn">Node ' + esc(node)
+      + ' still reports parrot mode on. If its rpt.conf stanza has <code>parrot = 1</code> (always on), cop 22 can\'t change that; set it to 0 in the ASL Web UI.</div>');
+  }
+}
+
 /* ── Recording Settings (owner only) ───────────────────────────────────────── */
 async function recLoad() {
   if (!_ttsVoices.length) await loadTtsVoices();
@@ -7034,6 +7153,10 @@ async function applyRoleNav() {
      role==='owner' check on /api/chat/log and the DELETE route. */
   var chatLogNavBtn = document.getElementById('nav-chat-log');
   if (chatLogNavBtn) chatLogNavBtn.style.display = isOwnerRole ? '' : 'none';
+  /* Login Log is owner-only too: it lists every account's IP addresses
+     (backend: role==='owner' check on /api/login-log). */
+  var loginLogNavBtn = document.getElementById('nav-login-log');
+  if (loginLogNavBtn) loginLogNavBtn.style.display = isOwnerRole ? '' : 'none';
   /* AudioSocket tap apply.sh needs root — owner-only, matches the backend's
      explicit role==='owner' check on /api/audiosocket-tap/apply. */
   /* Asterisk package updates install as root and restart Asterisk — owner-only,
@@ -7092,6 +7215,8 @@ window.addEventListener('DOMContentLoaded', async function() {
   checkForUpdate();
   aslUpdateBadge();
   checkNodeDrift();
+  checkParrot();
+  if (!_parrotTimer) _parrotTimer = setInterval(checkParrot, 30000);
   aslWebUiDecorate();
 });
 

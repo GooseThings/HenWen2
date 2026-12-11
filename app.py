@@ -55,7 +55,7 @@ import uuid
 import wave
 from datetime import datetime, timedelta, timezone
 from functools import wraps
-from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_file, Response, stream_with_context
+from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_file, Response, stream_with_context, has_request_context
 from flask.sessions import SecureCookieSessionInterface
 from werkzeug.security import generate_password_hash, check_password_hash
 from flask_wtf.csrf import CSRFProtect, generate_csrf
@@ -275,6 +275,12 @@ PASSWORD_MAX_LEN = 256
 CHAT_MESSAGE_MAX_LEN = 500
 CHAT_RETENTION_HOURS = 24
 CHAT_LOG_MAX_ROWS    = 5000
+# Login history (issue #38): every sign-in attempt, 2FA step and logout,
+# kept LOGIN_LOG_RETENTION_DAYS or LOGIN_LOG_MAX_ROWS, whichever is fewer.
+LOGIN_LOG_RETENTION_DAYS = int(os.environ.get('LOGIN_LOG_RETENTION_DAYS', '90'))
+LOGIN_LOG_MAX_ROWS       = int(os.environ.get('LOGIN_LOG_MAX_ROWS', '5000'))
+# Parrot mode (issue #34): how often `rpt stats` is read for it.
+PARROT_STATUS_TTL = 15
 
 # SECRET_KEY values that ship with the app/installer — used to warn the user
 # in the dashboard that they're still on the default and should change it.
@@ -1073,6 +1079,21 @@ def get_db():
     for _ev_col in ("initial_sound", "interval_sound", "final_sound"):
         if _ev_col not in _id_cols:
             conn.execute(f"ALTER TABLE id_configs ADD COLUMN {_ev_col} TEXT NOT NULL DEFAULT 'short'")
+    # Login history (issue #38). username is what was typed, so attempts on
+    # accounts that don't exist show up too; user_id is set only when it
+    # matched one. Written by _record_login_event(), never by a request
+    # that could make it fail.
+    conn.execute("""CREATE TABLE IF NOT EXISTS login_events (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts          REAL    NOT NULL,
+        event       TEXT    NOT NULL,
+        username    TEXT    DEFAULT '',
+        user_id     INTEGER,
+        ip          TEXT    DEFAULT '',
+        user_agent  TEXT    DEFAULT '',
+        via         TEXT    DEFAULT ''
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_login_events_ts ON login_events(ts)")
     conn.execute("""CREATE TABLE IF NOT EXISTS connection_history (
         id                INTEGER PRIMARY KEY AUTOINCREMENT,
         local_node        TEXT    NOT NULL,
@@ -2173,6 +2194,35 @@ def _clear_lockout(db, user_id):
     db.commit()
 
 
+# event values: 'login' (signed in), 'mfa_required' (password right, 2FA
+# code asked for), 'failed' (wrong password or no such account -- the log
+# says which, the login page never does), 'locked' (attempt while the
+# account was locked out), 'mfa_failed' (wrong 2FA code), 'logout'.
+LOGIN_EVENTS = ('login', 'mfa_required', 'failed', 'locked', 'mfa_failed', 'logout')
+
+
+def _record_login_event(event, username='', user=None, via=''):
+    """Add one row to login_events and prune old ones. Never raises: a
+    failed write is logged, and the login it describes goes ahead."""
+    try:
+        ua = (request.headers.get('User-Agent', '') if has_request_context() else '')[:200]
+        ip = (request.remote_addr or '') if has_request_context() else ''
+        now = time.time()
+        db = get_db()
+        db.execute("INSERT INTO login_events (ts, event, username, user_id, ip, user_agent, via) "
+                   "VALUES (?,?,?,?,?,?,?)",
+                   (now, event, str(username or '')[:64], user['id'] if user else None,
+                    ip[:64], ua, via))
+        db.execute("DELETE FROM login_events WHERE ts < ?",
+                   (now - LOGIN_LOG_RETENTION_DAYS * 86400,))
+        db.execute("DELETE FROM login_events WHERE id <= "
+                   "(SELECT id FROM login_events ORDER BY id DESC LIMIT 1 OFFSET ?)",
+                   (LOGIN_LOG_MAX_ROWS,))
+        db.commit()
+    except Exception as e:
+        log("WARN", f"[AUTH] Could not record login event {event!r} for {username!r}: {e}")
+
+
 def _do_login_attempt(username, password):
     """Shared password+lockout+MFA gate for /login and /api/login. Returns
     a (status, user) tuple where status is one of:
@@ -2188,20 +2238,26 @@ def _do_login_attempt(username, password):
     db   = get_db()
     user = db.execute("SELECT * FROM users WHERE username=? COLLATE NOCASE",
                       (username,)).fetchone()
+    via  = 'api' if request.path.startswith('/api/') else 'form'
     if user and user["locked_until"] and user["locked_until"] > time.time():
         check_password_hash(_DUMMY_PASSWORD_HASH, _peppered(password))
+        _record_login_event('locked', username, user, via)
         return ('locked', None)
     if not user:
         check_password_hash(_DUMMY_PASSWORD_HASH, _peppered(password))
+        _record_login_event('failed', username, None, via)
         return ('invalid', None)
     if not _verify_and_upgrade_password(db, user, password):
         _register_failed_login(db, user)
+        _record_login_event('failed', username, user, via)
         return ('invalid', None)
     if user["failed_login_count"] or user["locked_until"]:
         _clear_lockout(db, user["id"])
         user = db.execute("SELECT * FROM users WHERE id=?", (user["id"],)).fetchone()
     if user["totp_enabled"]:
+        _record_login_event('mfa_required', user["username"], user, via)
         return ('mfa_required', user)
+    _record_login_event('login', user["username"], user, via)
     return ('ok', user)
 
 
@@ -2285,6 +2341,7 @@ def login():
             new_user = db.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
             _establish_session(new_user)
             _seed_default_favorites(new_user["id"])
+            _record_login_event('login', username, new_user, 'setup')
             log("INFO", f"[AUTH] Initial account created for '{username}' (role=owner)")
             return redirect(url_for('index'))
 
@@ -2318,6 +2375,10 @@ def login():
 @app.route("/logout", methods=["POST"])
 def logout():
     username = session.get("username", "unknown")
+    if session.get('logged_in'):
+        _record_login_event('logout', username,
+                            {'id': session.get('user_id')} if session.get('user_id') else None,
+                            'form')
     remove_active_session(session.get("sid"))
     session.clear()
     log("INFO", f"[AUTH] Logout: '{username}'")
@@ -2372,9 +2433,11 @@ def login_2fa():
             session.pop('mfa_pending_uid', None)
             session.pop('mfa_pending_until', None)
             _establish_session(user)
+            _record_login_event('login', user['username'], user, '2fa-form')
             log("INFO", f"[AUTH] Login: '{user['username']}' (role={user['role']}, via 2FA)")
             return redirect(url_for('status_board' if user['role'] == 'user' else 'index'))
         _register_failed_login(db, user)
+        _record_login_event('mfa_failed', user['username'], user, '2fa-form')
         log("WARN", f"[AUTH] Wrong 2FA code for '{user['username']}'")
         return render_template("login.html", mfa_stage=True, error="Invalid code.")
     return render_template("login.html", mfa_stage=True, error=None)
@@ -2392,10 +2455,13 @@ def api_login_2fa():
     code = str(data.get("code", ""))
     if not _verify_totp_or_recovery(db, user, code):
         _register_failed_login(db, user)
+        _record_login_event('mfa_failed', user['username'], user, '2fa-api')
+        log("WARN", f"[AUTH] Wrong 2FA code for '{user['username']}'")
         return jsonify({"error": "Invalid code."}), 401
     session.pop('mfa_pending_uid', None)
     session.pop('mfa_pending_until', None)
     _establish_session(user)
+    _record_login_event('login', user['username'], user, '2fa-api')
     log("INFO", f"[AUTH] API Login: '{user['username']}' (role={user['role']}, via 2FA)")
     return jsonify({"ok": True, "role": user["role"], "username": user["username"],
                     "restrict_disconnect": bool(user["restrict_disconnect"]),
@@ -6694,6 +6760,44 @@ def _iax_netstats_remote_links(rows):
             and r["jitter_ms"] >= 0]
 
 
+_PARROT_LINE_RE = re.compile(r'^\s*Parrot Mode\.*\s*:\s*(\S+)', re.IGNORECASE)
+
+
+def _parse_parrot_mode(lines):
+    """`rpt stats <node>` -> True (parrot mode on), False (off), or None
+    (no "Parrot Mode" line: not a node, or the output changed). app_rpt
+    prints DISABLED when parrotmode is off and ENABLED otherwise, both for
+    COP 21 and for rpt.conf's always-on `parrot = 1`."""
+    for line in lines:
+        m = _PARROT_LINE_RE.match(line)
+        if m:
+            return m.group(1).upper() != 'DISABLED'
+    return None
+
+
+@_ttl_cached(PARROT_STATUS_TTL)
+def get_parrot_nodes():
+    """Local nodes with parrot mode on, for the kiosk banner and Manager's
+    warning (issue #34). COP 21 turns it on at runtime and nothing in
+    rpt.conf records that, so app_rpt's own `rpt stats` is read: one
+    read-only CLI command per local node per PARROT_STATUS_TTL, memoized so
+    it doesn't scale with kiosk tabs. Returns None when it couldn't be read
+    (AMI down), which callers treat as "nothing to warn about"."""
+    if not _ami_connected:
+        return None
+    content = read_conf_file(RPT_CONF_PATH)
+    nodes = [str(n) for n in (get_node_numbers(content) if content else [])]
+    if not nodes:
+        return []
+    try:
+        outs = ami_send_command(lambda ami: {n: ami.command(f"rpt stats {n}", log_level="DEBUG")
+                                             for n in nodes})
+    except Exception as e:
+        log("DEBUG", f"[PARROT] rpt stats read failed: {e}")
+        return None
+    return [n for n in nodes if _parse_parrot_mode(outs.get(n) or [])]
+
+
 @_ttl_cached(NET_JITTER_TTL)
 def get_network_jitter():
     """Worst-case jitter across the node's remote IAX2 links, for the kiosk
@@ -8787,6 +8891,7 @@ def api_status_board():
         "active_announcements": active_announcements,
         "scheduled_connectors": scheduled_connectors,
         "banner":            _get_active_kiosk_banner(),
+        "parrot_nodes":      get_parrot_nodes() or [],
     })
     resp.headers["Cache-Control"] = "no-store"
     return resp
@@ -12957,6 +13062,45 @@ def api_chat_log_get():
         "FROM chat_messages ORDER BY id DESC LIMIT ?", (CHAT_LOG_MAX_ROWS,)
     ).fetchall()
     resp = jsonify({'messages': [_chat_row_to_dict(r) for r in rows]})
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+@app.route('/api/login-log')
+def api_login_log():
+    """Login history (issue #38), newest first. Owner-only, like the chat
+    log: it carries every account's IP addresses. ?failures=1 keeps only
+    failed and locked attempts; ?limit= caps rows (default 500)."""
+    if session.get('role') != 'owner':
+        return jsonify({'error': 'Only the owner can view the login log'}), 403
+    try:
+        limit = max(1, min(int(request.args.get('limit', 500)), LOGIN_LOG_MAX_ROWS))
+    except ValueError:
+        limit = 500
+    where = "WHERE e.event IN ('failed','locked','mfa_failed')" \
+        if request.args.get('failures') in ('1', 'true') else ""
+    rows = get_db().execute(
+        "SELECT e.id, e.ts, e.event, e.username, e.user_id, e.ip, e.user_agent, e.via, "
+        "u.username AS account FROM login_events e LEFT JOIN users u ON u.id = e.user_id "
+        f"{where} ORDER BY e.id DESC LIMIT ?", (limit,)).fetchall()
+    since = time.time() - 86400
+    failed_24h = get_db().execute(
+        "SELECT COUNT(*) FROM login_events WHERE ts >= ? "
+        "AND event IN ('failed','locked','mfa_failed')", (since,)).fetchone()[0]
+    resp = jsonify({
+        'events': [{
+            'id': r['id'], 'ts': r['ts'], 'event': r['event'],
+            'username': r['username'], 'ip': r['ip'], 'user_agent': r['user_agent'],
+            'via': r['via'],
+            # 'known' is whether the typed name matched an account; shown to
+            # the owner only, never to whoever is trying to log in.
+            'known': r['user_id'] is not None,
+            'account': r['account'] or '',
+        } for r in rows],
+        'failed_24h': failed_24h,
+        'retention_days': LOGIN_LOG_RETENTION_DAYS,
+        'max_rows': LOGIN_LOG_MAX_ROWS,
+    })
     resp.headers['Cache-Control'] = 'no-store'
     return resp
 
@@ -21288,6 +21432,20 @@ def api_dtmf_cop():
         return jsonify(result)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/parrot-status")
+def api_parrot_status():
+    """Manager's parrot-mode warning (issue #34). Admin+ (falls through to
+    check_auth()'s default); disabling it is cop 22, which admins may run
+    (_DTMF_COP_ADMIN_SAFE). ?refresh=1 skips the cache, for right after a
+    cop 21/22."""
+    if request.args.get('refresh') == '1':
+        get_parrot_nodes.cache_clear()
+    nodes = get_parrot_nodes()
+    resp = jsonify({"nodes": nodes or [], "known": nodes is not None})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.route("/api/dtmf/status", methods=["POST"])

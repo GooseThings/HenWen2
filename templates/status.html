@@ -394,6 +394,10 @@ html, body { height: 100%; background: var(--bg); color: var(--text);
   font-size: 0.9rem; min-height: 32px;
 }
 .kiosk-banner-icon { color: var(--accent); flex-shrink: 0; margin-top: 0.1em; }
+/* Parrot mode (issue #34): same box as the Owner banner, warning-colored,
+   since it says the node is echoing transmissions back, not a message. */
+.kiosk-banner-bar.parrot-bar { background: rgba(210,153,34,.12); border-color: var(--warn); }
+.kiosk-banner-bar.parrot-bar .kiosk-banner-icon { color: var(--warn); }
 .kiosk-banner-text { flex: 1; min-width: 0; color: var(--text); font-weight: 500;
   overflow-wrap: anywhere; }
 
@@ -1834,6 +1838,14 @@ button.idle-badge.idle-pressing { border-color: rgba(224,68,68,.5); }
   <div class="kiosk-banner-bar" id="kiosk-banner-bar" style="display:none">
     <span class="kiosk-banner-icon"><svg class="icon"><use href="#icon-megaphone"></use></svg></span>
     <div class="kiosk-banner-text" id="kiosk-banner-text"></div>
+  </div>
+
+  <!-- Parrot mode on (issue #34), from data.parrot_nodes on the same
+       refreshBoard() cycle; shown to everyone, since anyone keying up
+       will hear themselves played back. -->
+  <div class="kiosk-banner-bar parrot-bar" id="parrot-bar" style="display:none">
+    <span class="kiosk-banner-icon"><svg class="icon"><use href="#icon-triangle-alert"></use></svg></span>
+    <div class="kiosk-banner-text" id="parrot-bar-text"></div>
   </div>
 
   <!-- Content -->
@@ -5015,6 +5027,18 @@ async function refreshBoard() {
         kioskBannerBar.style.display = 'flex';
       } else {
         kioskBannerBar.style.display = 'none';
+      }
+    }
+    var parrotBar = document.getElementById('parrot-bar');
+    if (parrotBar) {
+      var pn = data.parrot_nodes || [];
+      if (pn.length) {
+        document.getElementById('parrot-bar-text').textContent =
+          'Parrot mode is on for node ' + pn.join(', ') +
+          ': anything you transmit is played back over the air.';
+        parrotBar.style.display = 'flex';
+      } else {
+        parrotBar.style.display = 'none';
       }
     }
     recordKeyedHistory(allLinked);
