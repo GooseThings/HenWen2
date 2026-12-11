@@ -6921,14 +6921,31 @@ function _txExp() {
   return r;
 }
 function _txExpTri(v, dflt) { return v === 'on' ? true : (v === 'off' ? false : dflt); }
+/* The saved mic settings, read once. A mic chain records the prefs it was
+   built from (_tx.chainPrefs), so a failed live change can reopen the mic
+   exactly as it was (see _txReapplyMicOnce). */
+function _txPrefsNow() { return { exp: _txExp(), agc: _txSavedAgc() }; }
+/* Write prefs back as the saved settings, keeping the current speaker pick
+   (not a mic setting), and tell the Audio Sources menu to redraw. */
+function _txSavePrefs(prefs) {
+  var exp = {}, cur = _txExp();
+  for (var k in prefs.exp) exp[k] = prefs.exp[k];
+  exp.spk = cur.spk;
+  try {
+    localStorage.setItem('henwen-tx-exp', JSON.stringify(exp));
+    localStorage.setItem('henwen-tx-agc', prefs.agc ? '1' : '0');
+  } catch (e) {}
+  try { document.dispatchEvent(new Event('henwen-tx-prefs')); } catch (e) {}
+}
 /* Effective constraints, shared by arming and the probe so the probe tests
    exactly what arming would ask for. */
-function _txExpConstraints(withDevice) {
-  var e = _txExp();
+function _txExpConstraints(withDevice, prefs) {
+  prefs = prefs || _txPrefsNow();
+  var e = prefs.exp;
   var c = {
     echoCancellation: _txExpTri(e.aec, true),
     noiseSuppression: _txExpTri(e.ns, true),
-    autoGainControl:  _txExpTri(e.agc, _txSavedAgc()),
+    autoGainControl:  _txExpTri(e.agc, prefs.agc),
   };
   if (withDevice && e.mic) c.deviceId = { exact: e.mic };
   return c;
@@ -6938,17 +6955,21 @@ function _txExpConstraints(withDevice) {
 function _txSinkSupported() {
   return typeof HTMLMediaElement !== 'undefined' && typeof HTMLMediaElement.prototype.setSinkId === 'function';
 }
-function _txEffectiveAgc() { return _txExpTri(_txExp().agc, _txSavedAgc()); }
+function _txEffectiveAgc(prefs) {
+  prefs = prefs || _txPrefsNow();
+  return _txExpTri(prefs.exp.agc, prefs.agc);
+}
 
-function _txBuildMicChain() {
-  var expMic = _txExp().mic;
-  var gum = navigator.mediaDevices.getUserMedia({ audio: _txExpConstraints(true), video: false })
+function _txBuildMicChain(prefs) {
+  prefs = prefs || _txPrefsNow();
+  var expMic = prefs.exp.mic;
+  var gum = navigator.mediaDevices.getUserMedia({ audio: _txExpConstraints(true, prefs), video: false })
     .catch(function(err) {
       /* A saved deviceId can go stale (device unplugged, id rotated); fall
          back to the default input rather than failing to arm at all. */
       if (!expMic) throw err;
       _txDiag('mic-exp-fallback', (err && err.name) + ' deviceId=' + expMic.slice(0, 8));
-      return navigator.mediaDevices.getUserMedia({ audio: _txExpConstraints(false), video: false });
+      return navigator.mediaDevices.getUserMedia({ audio: _txExpConstraints(false, prefs), video: false });
     });
   return gum.then(function(raw) {
     /* Which mic actually got picked, and which processing Chrome actually
@@ -6974,6 +6995,7 @@ function _txBuildMicChain() {
       }).catch(function() {});
     } catch (e) {}
     _tx.rawStream = raw;
+    _tx.chainPrefs = prefs;
     _tx.audioCtx  = new (window.AudioContext || window.webkitAudioContext)();
     var src  = _tx.audioCtx.createMediaStreamSource(raw);
     _tx.gainNode = _tx.audioCtx.createGain();
@@ -6998,8 +7020,8 @@ function _txBuildMicChain() {
        stage buys nothing; hand the call the raw mic track directly rather
        than depending on the WebAudio graph surviving the route change. The
        meter still reads the raw signal via the analyser. */
-    var pathPref = _txExp().path;
-    var useRaw = pathPref === 'raw' || (pathPref !== 'graph' && _txEffectiveAgc());
+    var pathPref = prefs.exp.path;
+    var useRaw = pathPref === 'raw' || (pathPref !== 'graph' && _txEffectiveAgc(prefs));
     if (useRaw) {
       src.connect(_tx.analyser);
       return raw;
@@ -7814,6 +7836,7 @@ function _txReleaseMic() {
   if (_tx.audioCtx) { try { _tx.audioCtx.close(); } catch (e) {} _tx.audioCtx = null; }
   _tx.gainNode = null;
   _tx.analyser = null;
+  _tx.chainPrefs = null;
 }
 
 /* Apply a changed mic setting (Audio Sources, BT/Car Mic) to the call that
@@ -7827,25 +7850,63 @@ function _txReleaseMic() {
    Resolves 'live' (applied), 'none' (no call with a mic to apply it to;
    the setting is read on the next call) or 'failed'. */
 var _txReapplyQueue = Promise.resolve();
+var _txReapplySeq = 0;
 function _txReapplyMicLive() {
   /* One at a time: two quick changes running side by side would each save
      the same "old" chain and the first replacement would never be
-     released. Each run reads the settings as they are when it starts, so
-     the last change still wins. */
-  var p = _txReapplyQueue.then(_txReapplyMicOnce, _txReapplyMicOnce);
+     released. Each request carries the settings saved when it was made,
+     and a sequence number so a failing request can tell whether a newer
+     change is already waiting (see _txReapplyMicOnce's rollback). */
+  var prefs = _txPrefsNow(), seq = ++_txReapplySeq;
+  var run = function() { return _txReapplyMicOnce(prefs, seq); };
+  var p = _txReapplyQueue.then(run, run);
   _txReapplyQueue = p.catch(function() {});
   return p;
 }
 
 function _txMicChainSnapshot() {
-  return { raw: _tx.rawStream, ctx: _tx.audioCtx, gain: _tx.gainNode, an: _tx.analyser };
+  return { raw: _tx.rawStream, ctx: _tx.audioCtx, gain: _tx.gainNode, an: _tx.analyser,
+           prefs: _tx.chainPrefs };
+}
+function _txMicChainRestore(c) {
+  _tx.rawStream = c.raw; _tx.audioCtx = c.ctx; _tx.gainNode = c.gain; _tx.analyser = c.an;
+  _tx.chainPrefs = c.prefs;
 }
 function _txMicChainRelease(c) {
   try { if (c.raw) c.raw.getTracks().forEach(function(t) { t.stop(); }); } catch (e) {}
   try { if (c.ctx && c.ctx.state !== 'closed') c.ctx.close(); } catch (e) {}
 }
 
-function _txReapplyMicOnce() {
+/* Last resort when a live change left the call with no working mic: never
+   leave PTT able to key the node with nothing behind it. A one-call
+   session drops to listen-only on the silent track, exactly as when the
+   mic is refused at call start; an Arm TX call exists only to transmit,
+   so it is disarmed. */
+function _txMicLostOnCall(sess, sender) {
+  _txUnkey();
+  _txReleaseMic();
+  if (window._sip && _sip.session === sess) {
+    _sip.micOk = false;
+    _sip.canTx = false;
+    try { sender.replaceTrack(_sipSilentStream().getAudioTracks()[0]).catch(function() {}); } catch (e) {}
+    _sipShowPtt(false);
+    _txUpdateBtn();
+    dashFitNodeCard();
+    sbToast('Microphone unavailable, listening only. Stop and start Listen to try again.', false);
+  } else if (_tx.session === sess) {
+    disarmTx();
+    sbToast('Microphone unavailable. TX disarmed; arm TX to try again.', false);
+  }
+  _txDiag('mic-reapply-lost', sess === (window._sip && _sip.session) ? 'listen-only' : 'disarmed');
+}
+
+/* Resolves 'live' (the call carries the new setting), 'none' (no call with
+   a mic to apply it to; the setting is read on the next call), 'reverted'
+   (the new setting could not be opened: the call is on the previous one,
+   which is saved back so the menu shows what is in use) or 'lost' (no mic
+   could be opened at all; see _txMicLostOnCall). */
+function _txReapplyMicOnce(prefs, seq) {
+  prefs = prefs || _txPrefsNow();
   var sess = _txActiveSession();
   var sipCall = !!(window._sip && _sip.session && sess === _sip.session);
   /* A listen-only or mic-refused one-call session sends a silent track and
@@ -7862,6 +7923,7 @@ function _txReapplyMicOnce() {
   if (!sender || typeof sender.replaceTrack !== 'function') return Promise.resolve('none');
   var current = function() { return _txActiveSession() === sess; };
   var old = _txMicChainSnapshot();
+  var oldPrefs = old.prefs || _txPrefsNow();
   var oldAlive = true;
   var replaceFailed = false;
 
@@ -7877,8 +7939,8 @@ function _txReapplyMicOnce() {
     return 'none';
   }
 
-  function swapIn() {
-    return _txBuildMicChain().then(function(stream) {
+  function swapIn(prefs) {
+    return _txBuildMicChain(prefs).then(function(stream) {
       var neu = _txMicChainSnapshot();
       if (!current()) return abandon(neu);
       return sender.replaceTrack(stream.getAudioTracks()[0]).then(function() {
@@ -7893,7 +7955,7 @@ function _txReapplyMicOnce() {
            old one (if it is still open). */
         _txMicChainRelease(neu);
         if (oldAlive) {
-          _tx.rawStream = old.raw; _tx.audioCtx = old.ctx; _tx.gainNode = old.gain; _tx.analyser = old.an;
+          _txMicChainRestore(old);
           if (old.an) _txStartMeter();
         } else {
           _txReleaseMic();
@@ -7908,26 +7970,45 @@ function _txReapplyMicOnce() {
      builds refuse a second capture stream while one is open: then release
      the old one and try once more. A failed getUserMedia leaves _tx as it
      was (_txBuildMicChain assigns only after it succeeds). */
-  return swapIn().catch(function(err) {
+  return swapIn(prefs).catch(function(err) {
     if (!current()) return abandon(null);
-    if (replaceFailed || !oldAlive) throw err;  /* only a failed mic open is retried */
+    if (replaceFailed) throw err;  /* only a failed mic open is retried */
     _txDiag('mic-reapply-retry', (err && err.name) + ' ' + (err && err.message));
     _txMicChainRelease(old);
     oldAlive = false;
-    return swapIn();
+    return swapIn(prefs);
   }).then(function(r) {
     if (r === 'live') _txDiag('mic-reapply', 'ok');
     return r;
   }, function(err) {
+    if (!current()) return abandon(null);
     _txDiag('mic-reapply-err', (err && err.name) + ' ' + (err && err.message));
-    return 'failed';
+    /* Save the settings in use back, unless the user has made a newer
+       change since this one: that change is saved and queued behind this
+       run, and rolling it back would make it apply the old settings and
+       report success. */
+    if (!seq || seq === _txReapplySeq) _txSavePrefs(oldPrefs);
+    /* Still on the old mic: nothing more to do. */
+    if (oldAlive && _tx.rawStream === old.raw) return 'reverted';
+    /* The old mic was closed for the retry: reopen it as it was. */
+    replaceFailed = false;
+    return swapIn(oldPrefs).then(function(r) {
+      if (r === 'live') { _txDiag('mic-reapply', 'reverted'); return 'reverted'; }
+      return r;
+    }, function(err2) {
+      if (!current()) return abandon(null);
+      _txDiag('mic-reapply-err', 'reopen: ' + (err2 && err2.name) + ' ' + (err2 && err2.message));
+      _txMicLostOnCall(sess, sender);
+      return 'lost';
+    });
   });
 }
 
 /* The line shown after a mic setting changes, for whichever outcome. */
 function _txReapplyMsg(r) {
   if (r === 'live') return 'Applied to the live call.';
-  if (r === 'failed') return 'Could not reopen the microphone with that setting. Stop and start Listen (or re-arm TX) to retry.';
+  if (r === 'reverted') return 'Could not open the microphone with that setting, so the previous setting is back in use.';
+  if (r === 'lost') return 'Microphone unavailable, listening only.';
   return 'Saved. Used the next time you Listen or arm TX.';
 }
 
@@ -8181,7 +8262,7 @@ function _unkeyBeepWatch(nodes) {
       agcMsg.textContent = 'Bluetooth mic setting saved. Applying…';
       agcMsg.style.display = '';
       _txReapplyMicLive().then(function(r) {
-        agcMsg.textContent = 'Bluetooth mic setting saved. ' + _txReapplyMsg(r);
+        agcMsg.textContent = (r === 'live' || r === 'none' ? 'Bluetooth mic setting saved. ' : '') + _txReapplyMsg(r);
       });
     }
   });
@@ -8287,11 +8368,27 @@ function _unkeyBeepWatch(nodes) {
       });
     })(fk);
   }
-  var _expInit = _txExp();
-  for (var ik in fields) {
-    var el = document.getElementById(fields[ik]);
-    if (el.options.length && ik !== 'mic' && ik !== 'spk') el.value = _expInit[ik];
+  function expRender() {
+    var e = _txExp();
+    for (var ik in fields) {
+      var el = document.getElementById(fields[ik]);
+      if (!el.options.length || ik === 'spk') continue;
+      /* The mic list is filled by a scan; a saved id it doesn't hold shows
+         as System default, as fillSelect() does. */
+      if (ik === 'mic') {
+        el.value = Array.prototype.some.call(el.options, function(o) { return o.value === e.mic; }) ? e.mic : '';
+      } else {
+        el.value = e[ik];
+      }
+    }
   }
+  expRender();
+  /* A live change that could not be opened puts the previous settings
+     back (_txSavePrefs); show them. */
+  document.addEventListener('henwen-tx-prefs', function() {
+    expRender();
+    _txRenderAgcBtn(_txSavedAgc());
+  });
   expBtn.addEventListener('click', function() {
     var open = !expPanel.classList.contains('open');
     expPanel.classList.toggle('open', open);
