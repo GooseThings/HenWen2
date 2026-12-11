@@ -45,6 +45,7 @@ asterisk ALL=(root) NOPASSWD: ${INSTALL_DIR}/scripts/rotate_secret_key.sh
 asterisk ALL=(root) NOPASSWD: ${INSTALL_DIR}/scripts/update_service_ports.sh
 asterisk ALL=(root) NOPASSWD: ${SYSTEMD_RUN_BIN} --unit=henwen-updater --collect ${INSTALL_DIR}/scripts/update.sh
 asterisk ALL=(root) NOPASSWD: ${INSTALL_DIR}/scripts/asl-asterisk-update.sh check
+asterisk ALL=(root) NOPASSWD: ${SYSTEMD_RUN_BIN} --unit=henwen-asl-upgrade --collect ${INSTALL_DIR}/scripts/asl-asterisk-update.sh install
 asterisk ALL=(root) NOPASSWD: ${INSTALL_DIR}/setup/audiosocket-tap/apply.sh
 asterisk ALL=(root) NOPASSWD: ${INSTALL_DIR}/setup/ws-audio/apply.sh
 asterisk ALL=(root) NOPASSWD: ${INSTALL_DIR}/setup/browser-tx/apply.sh

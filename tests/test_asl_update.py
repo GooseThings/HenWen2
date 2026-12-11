@@ -1,7 +1,8 @@
-"""Tests for the Manager > Asterisk Updates check: apt output parsing, the
-weekly-check state machine and the owner-gated routes. Installing was handed
-to Cockpit/the ASL Web UI (docs/ASL-WEB-UI-PLAN.md, decision 2). Nothing here
-touches apt, sudo or systemd -- _asl_run is stubbed."""
+"""Tests for the Manager > Asterisk Updates feature: apt output parsing, log
+line classification, the weekly-check state machine and the owner-gated
+routes. Nothing here touches apt, sudo or systemd -- every subprocess seam
+(_asl_run, _asl_upgrade_running, subprocess.run) is stubbed."""
+
 import json
 import subprocess
 
@@ -60,6 +61,43 @@ class TestParsing:
         assert out[2]["old"] == "" and out[2]["new"] == "1.0"
 
 
+class TestLineClassification:
+    def levels(self, lines):
+        return [lv for lv, _ in app.classify_asl_update_lines(lines)]
+
+    def test_script_prefixes(self):
+        assert self.levels([
+            "[10:00:00] [INFO] hello",
+            "[10:00:01] [WARN] careful",
+            "[10:00:02] [ERROR] bad",
+        ]) == ["info", "warn", "error"]
+
+    def test_apt_passthrough_patterns(self):
+        assert self.levels([
+            "Unpacking asl3-asterisk (2:22.10.1) over (2:22.9.0) ...",
+            "E: Sub-process /usr/bin/dpkg returned an error code (1)",
+            "W: some apt warning",
+            " ==> Keeping old config file as default.",
+            "dpkg: error processing package asl3-asterisk (--configure):",
+        ]) == ["info", "error", "warn", "warn", "error"]
+
+    def test_indented_continuations_inherit_previous_warn_or_error(self):
+        lv = self.levels([
+            "[10:00:00] [WARN] new defaults saved:",
+            "        /etc/asterisk/rpt.conf.dpkg-dist",
+            "[10:00:01] [INFO] next",
+            "        2:22.9.0",
+        ])
+        assert lv == ["warn", "warn", "info", "info"]
+
+    def test_prev_level_carries_into_continuations(self):
+        assert [lv for lv, _ in app.classify_asl_update_lines(
+            ["        /etc/asterisk/rpt.conf.dpkg-dist"], "warn")] == ["warn"]
+        assert [lv for lv, _ in app.classify_asl_update_lines(
+            ["        x"], "bogus")] == ["info"]
+
+    def test_result_markers(self):
+        assert self.levels(["=== RESULT: SUCCESS ===", "=== RESULT: FAILED ==="]) == ["ok", "error"]
 
 
 @pytest.fixture()
@@ -141,6 +179,7 @@ class TestRoutes:
 
     @pytest.mark.parametrize("method,path", [
         ("get", "/api/asl-update/status"), ("post", "/api/asl-update/check"),
+        ("post", "/api/asl-update/install"), ("get", "/api/asl-update/log"),
     ])
     def test_non_owner_is_refused(self, client, create_user, method, path):
         create_user("owner1", role="owner")
@@ -148,20 +187,171 @@ class TestRoutes:
         _login(client, "admin1", "admin1s-password1")
         assert getattr(client, method)(path).status_code == 403
 
+    def test_install_requires_confirm(self, client, create_user, monkeypatch):
+        self._owner(client, create_user)
+        monkeypatch.setattr(app, "_asl_upgrade_running", lambda: False)
+        assert client.post("/api/asl-update/install", json={}).status_code == 400
+
+    def test_install_refuses_when_up_to_date(self, client, create_user, monkeypatch):
+        self._owner(client, create_user)
+        monkeypatch.setattr(app, "_asl_upgrade_running", lambda: False)
+        monkeypatch.setattr(app, "_asl_collect_update_info",
+                            lambda: {"available": False, "packages": [], "will_upgrade": [], "error": ""})
+        r = client.post("/api/asl-update/install", json={"confirm": True})
+        assert r.status_code == 409
+
+    def test_install_refuses_while_running(self, client, create_user, monkeypatch):
+        self._owner(client, create_user)
+        monkeypatch.setattr(app, "_asl_upgrade_running", lambda: True)
+        assert client.post("/api/asl-update/install", json={"confirm": True}).status_code == 409
+
+    def test_install_launches_exact_sudoers_command(self, client, create_user, monkeypatch):
+        self._owner(client, create_user)
+        monkeypatch.setattr(app, "_asl_upgrade_running", lambda: False)
+        monkeypatch.setattr(app, "_asl_collect_update_info", lambda: {
+            "available": True, "packages": [], "error": "",
+            "will_upgrade": [{"name": "asl3-asterisk", "old": "1", "new": "2"}]})
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen["cmd"] = cmd
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(app.subprocess, "run", fake_run)
+        r = client.post("/api/asl-update/install", json={"confirm": True})
+        assert r.status_code == 200
+        # Must match provision-sudoers.sh's rule argument-for-argument, or
+        # sudo -n refuses it.
+        assert seen["cmd"] == [app.SUDO_PATH, "-n", app.SYSTEMD_RUN_PATH,
+                               "--unit=henwen-asl-upgrade", "--collect",
+                               app.ASL_UPDATE_SCRIPT_PATH, "install"]
+
+    def test_sudo_failure_is_reported_with_hint(self, client, create_user, monkeypatch):
+        self._owner(client, create_user)
+        monkeypatch.setattr(app, "_asl_upgrade_running", lambda: False)
+        monkeypatch.setattr(app, "_asl_collect_update_info", lambda: {
+            "available": True, "packages": [], "error": "",
+            "will_upgrade": [{"name": "a", "old": "1", "new": "2"}]})
+        monkeypatch.setattr(app.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 1, "", "sudo: a password is required"))
+        r = client.post("/api/asl-update/install", json={"confirm": True})
+        assert r.status_code == 500 and "sudoers" in r.get_json()["hint"]
 
 
+class TestLogRoute:
+    @pytest.fixture()
+    def logfile(self, tmp_path, monkeypatch, client, create_user):
+        create_user("owner1", role="owner")
+        _login(client, "owner1")
+        path = tmp_path / "asl.log"
+        monkeypatch.setattr(app, "ASL_UPDATE_LOG_PATH", str(path))
+        monkeypatch.setattr(app, "_asl_upgrade_running", lambda: False)
+        return path
+
+    def test_no_log_yet(self, client, logfile):
+        d = client.get("/api/asl-update/log").get_json()
+        assert d["exists"] is False and d["lines"] == []
+
+    def test_incremental_reads_and_result(self, client, logfile):
+        logfile.write_text("[10:00:00] [INFO] a\n[10:00:01] [WARN] b\n=== RESULT: SUCCESS ===\n")
+        d = client.get("/api/asl-update/log").get_json()
+        assert [l["level"] for l in d["lines"]] == ["info", "warn", "ok"]
+        assert d["result"] == "SUCCESS"
+        again = client.get(f"/api/asl-update/log?offset={d['offset']}").get_json()
+        assert again["lines"] == []
+
+    def test_partial_line_held_back_while_running(self, client, logfile, monkeypatch):
+        monkeypatch.setattr(app, "_asl_upgrade_running", lambda: True)
+        logfile.write_text("[10:00:00] [INFO] whole\n[10:00:01] [INF")
+        d = client.get("/api/asl-update/log").get_json()
+        assert [l["text"] for l in d["lines"]] == ["[10:00:00] [INFO] whole"]
+        logfile.write_text("[10:00:00] [INFO] whole\n[10:00:01] [INFO] done\n")
+        d2 = client.get(f"/api/asl-update/log?offset={d['offset']}").get_json()
+        assert [l["text"] for l in d2["lines"]] == ["[10:00:01] [INFO] done"]
+
+    def test_new_run_replacing_the_file_resets_the_offset(self, client, logfile):
+        logfile.write_text("[10:00:00] [INFO] new run\n")
+        d = client.get("/api/asl-update/log?offset=99999").get_json()
+        assert d["reset"] is True and len(d["lines"]) == 1
+
+    def test_new_run_longer_than_old_offset_is_still_reset(self, client, logfile):
+        """A new run that already grew past this tab's offset: only the run
+        id (the file's inode) can tell it apart."""
+        logfile.write_text("[10:00:00] [INFO] old run\n")
+        d = client.get("/api/asl-update/log").get_json()
+        old_run = d["run"]
+        logfile.rename(str(logfile) + ".1")
+        logfile.write_text("".join(f"[10:00:{i:02d}] [INFO] new line {i}\n" for i in range(20)))
+        d2 = client.get(f"/api/asl-update/log?offset={d['offset']}&run={old_run}").get_json()
+        assert d2["run"] != old_run and d2["reset"] is True
+        assert d2["lines"][0]["text"].endswith("new line 0") and len(d2["lines"]) == 20
+
+    def test_continuation_keeps_level_across_polls(self, client, logfile):
+        logfile.write_text("[10:00:00] [WARN] kept configs:\n")
+        d = client.get("/api/asl-update/log").get_json()
+        assert d["lines"][-1]["level"] == "warn"
+        with open(logfile, "a") as f:
+            f.write("        /etc/asterisk/rpt.conf\n")
+        d2 = client.get(f"/api/asl-update/log?offset={d['offset']}&run={d['run']}&prev=warn").get_json()
+        assert [l["level"] for l in d2["lines"]] == ["warn"]
 
 
+class TestRefreshAfterInstall:
+    def _spy(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(app, "_asl_check_for_updates", lambda refresh=True: calls.append(refresh))
+
+        class SyncThread:
+            def __init__(self, target, **kw): self.target = target
+            def start(self): self.target()
+
+        monkeypatch.setattr(app.threading, "Thread", SyncThread)
+        return calls
+
+    def test_finished_run_newer_than_check_rereads_without_apt_update(self, monkeypatch):
+        calls = self._spy(monkeypatch)
+        monkeypatch.setattr(app, "_asl_log_mtime", lambda: 2000.0)
+        app._asl_refresh_after_install({"checked_at": 1000.0}, running=False)
+        assert calls == [False]
+
+    def test_no_reread_while_running_or_when_check_is_newer(self, monkeypatch):
+        calls = self._spy(monkeypatch)
+        monkeypatch.setattr(app, "_asl_log_mtime", lambda: 2000.0)
+        app._asl_refresh_after_install({"checked_at": 1000.0}, running=True)
+        app._asl_refresh_after_install({"checked_at": 3000.0}, running=False)
+        monkeypatch.setattr(app, "_asl_log_mtime", lambda: None)
+        app._asl_refresh_after_install({"checked_at": 1000.0}, running=False)
+        assert calls == []
 
 
-
-
-def test_install_half_is_gone():
-    """Decision 2: no install route, no root install rule, script check-only."""
+def test_sudoers_rule_matches_install_argv():
+    """provision-sudoers.sh must allow exactly the argv the install route
+    runs, or sudo -n refuses it in production."""
     import os
     root = os.path.join(os.path.dirname(__file__), "..")
-    rules = {r.rule for r in app.app.url_map.iter_rules()}
-    assert "/api/asl-update/install" not in rules and "/api/asl-update/log" not in rules
-    assert "asl-asterisk-update.sh install" not in open(os.path.join(root, "scripts", "provision-sudoers.sh")).read()
+    rules = open(os.path.join(root, "scripts", "provision-sudoers.sh")).read()
+    assert ("NOPASSWD: ${SYSTEMD_RUN_BIN} --unit=henwen-asl-upgrade --collect "
+            "${INSTALL_DIR}/scripts/asl-asterisk-update.sh install") in rules
+    assert app.ASL_UPDATE_UNIT == "henwen-asl-upgrade"
+    assert app.ASL_UPDATE_SCRIPT_PATH.endswith(os.path.join("scripts", "asl-asterisk-update.sh"))
+
+
+def test_config_backup_excludes_henwen_secrets():
+    """The /etc/asterisk tarball must not carry HenWen's user DB (henwen.db
+    on 1.x, henwen2.db on 2.0), SIP secrets or generated SIP accounts."""
+    import os
+    root = os.path.join(os.path.dirname(__file__), "..")
     script = open(os.path.join(root, "scripts", "asl-asterisk-update.sh")).read()
-    assert "apt-get install" not in script and "usage: $0 check" in script
+    for pat in ("--exclude='henwen*.db*'", "--exclude='henwen*.secret'",
+                "--exclude='henwen-sip-users*.conf'"):
+        assert pat in script
+
+
+def test_install_fails_when_apt_cannot_plan_the_upgrade():
+    """Zero Inst lines from a failed `apt-get -s` is not "up to date"."""
+    import os
+    root = os.path.join(os.path.dirname(__file__), "..")
+    script = open(os.path.join(root, "scripts", "asl-asterisk-update.sh")).read()
+    sim = script.index('sim=$(apt-get -s install')
+    assert script.index('rc=$?', sim) < script.index("grep -c '^Inst '", sim)
+    assert "could not plan the upgrade" in script
