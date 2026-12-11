@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Changed: Manager > Asterisk Updates installs updates again.** The
+  Install Update button, live log and `/etc/asterisk` backup are back.
+  Installing had been left to Cockpit, but Cockpit runs on port 9090, which
+  a node managed remotely doesn't expose to the internet, so there was no way
+  to update without a shell. The config backup now also leaves out 2.0's
+  `henwen2.db`, the SIP secrets and the generated per-user SIP accounts.
+  Needs the refreshed sudoers rule (Launch Updater does this).
 - **Fixed: no TX controls for listeners who can't transmit.** A guest, or a
   listen-only account, never sees Arm TX or the PTT bar, and the Space bar
   does nothing on their call. An account demoted to listen-only while logged

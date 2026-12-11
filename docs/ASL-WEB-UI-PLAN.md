@@ -84,7 +84,7 @@ Each was checked against the package source.
 | General Settings: node stanza | Nodes > General / Radio | Partial | Read-only, then remove |
 | General Settings: macros, schedules | Raw editing only | None | Keep (decision 4) |
 | Asterisk Console, verbosity, log | Asterisk > Console; Diagnostics > log | Near-exact | Remove |
-| Asterisk Updates (installs, backup, confold, live log) | Check only, hands off to Cockpit | Partial | Retire (decision 2) |
+| Asterisk Updates (installs, backup, confold, live log) | Check only, hands off to Cockpit | Partial | Keep (decision 2, reversed 2026-12-11) |
 | Node Access | Nodes > Access control | Exact: same AstDB `allowlist`/`denylist` keys (`nodes/access.py`) | Keep (decision 1) |
 | AMI Diagnostics | Overview / Asterisk status | Partial | Keep the HenWen-credential test |
 | Dashboard, Node Control, DTMF, Node ID, Smart Connector, Announcements, NWS, Recordings, Stream Relay, Discord/IRC/Meshtastic, Kiosk, TX/RX Diag, SIP identities, Users, Alerts, DVSwitch | — | None | Keep: this is the product |
@@ -98,10 +98,14 @@ reverse before W3 merges.
    cannot conflict, and removing it would make a club admin need a Linux
    account in `asl-web-ui` to block a node. Manager links to the UI's
    equivalent when it is installed.
-2. **Asterisk Updates: retire.** ASL plus Cockpit is the supported path, and
-   retiring it removes `scripts/asl-asterisk-update.sh` and two passwordless-root
-   sudoers rules. The weekly "update available" notice stays and points at
-   Cockpit.
+2. **Asterisk Updates: keep (reversed 2026-12-11).** Originally "retire: ASL
+   plus Cockpit is the supported path", and W3 removed the installer. Reversed
+   because Cockpit listens on port 9090, which a remotely managed node does
+   not expose to the internet and should not, so an owner reaching the node
+   only through HenWen's HTTPS had no way to install an update. The installer
+   (`scripts/asl-asterisk-update.sh install`, its `systemd-run` sudoers rule,
+   `/api/asl-update/install|log`) is back as it was before W3. Cockpit stays
+   the alternative for anyone who can reach it.
 3. **Require the ASL Web UI for 2.0.** 2.0 already needs HTTPS for one-call
    audio. Without this, nothing is ever deleted — the fallback has to live
    forever. Cost: Debian 13 only.
