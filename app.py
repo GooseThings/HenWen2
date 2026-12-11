@@ -7420,13 +7420,35 @@ def _users_sip_response(payload, prov):
     not a failure."""
     if prov is None:
         return payload
-    payload["sip"] = {k: prov.get(k) for k in ("ok", "accounts", "reloaded", "included",
-                                                 "error", "detail")}
+    payload["sip"] = _sip_provision_public(prov)
     if not prov.get("ok"):
-        payload["warning"] = prov.get("error") or "SIP provisioning did not complete"
+        payload["warning"] = payload["sip"]["error"]
     elif not prov.get("included"):
-        payload["warning"] = prov.get("detail")
+        payload["warning"] = payload["sip"]["detail"]
     return payload
+
+
+_SIP_PROVISION_FAILED_MSG = ("SIP provisioning did not complete; see the HenWen "
+                             "journal for why")
+
+
+def _sip_provision_public(prov):
+    """The client-safe view of a sip_provision_accounts() result. Its
+    `error`/`detail` can carry exception or AMI text, which goes to the
+    journal (sip_provision_accounts() already logs it); the client gets
+    fixed messages instead (CodeQL py/stack-trace-exposure), same as
+    _node_drift_provision_sip()."""
+    ok = bool(prov.get("ok"))
+    included = prov.get("included")
+    if not ok:
+        detail = ""
+    elif not included:
+        detail = _SIP_NOT_INCLUDED_DETAIL
+    else:
+        detail = "Asterisk reloaded" if prov.get("reloaded") else "No change"
+    return {"ok": ok, "accounts": prov.get("accounts"), "reloaded": prov.get("reloaded"),
+            "included": included, "node": prov.get("node"),
+            "error": None if ok else _SIP_PROVISION_FAILED_MSG, "detail": detail}
 
 
 @app.route("/api/users", methods=["POST"])
@@ -9715,7 +9737,8 @@ def api_sip_users_apply():
     prov = sip_provision_accounts("apply.sh", force_reload=True)
     log("INFO", f"[API] Per-user SIP includes applied by '{session.get('username')}'; "
                 f"provisioned {prov.get('accounts')} account(s), reloaded={prov.get('reloaded')}")
-    return jsonify({"success": True, "output": output, "provision": prov,
+    return jsonify({"success": True, "output": output,
+                    "provision": _sip_provision_public(prov),
                     "message": "Per-user SIP wiring applied."})
 
 
@@ -16030,6 +16053,12 @@ def _sip_hangup_endpoint_channels(endpoint):
     return _sip_hangup_endpoint_channels_detail(endpoint)["hung"]
 
 
+_SIP_NOT_INCLUDED_DETAIL = ("Generated files written, but pjsip.conf/"
+                            "extensions.conf do not include them yet -- "
+                            "run setup/sip-users/apply.sh (Manager > TX "
+                            "Diagnostics > Per-user SIP)")
+
+
 def sip_provision_accounts(reason="", force_reload=False, db=None):
     """Render the generated files from the users table, write them if they
     changed, and reload Asterisk -- only when something changed (or
@@ -16070,10 +16099,7 @@ def sip_provision_accounts(reason="", force_reload=False, db=None):
             if not result["included"]:
                 # Written but not read: Asterisk has no include line for these
                 # files, so a reload would be a no-op. Say so instead.
-                result["detail"] = ("Generated files written, but pjsip.conf/"
-                                    "extensions.conf do not include them yet -- "
-                                    "run setup/sip-users/apply.sh (Manager > TX "
-                                    "Diagnostics > Per-user SIP)")
+                result["detail"] = _SIP_NOT_INCLUDED_DETAIL
                 return result
             if changed or force_reload:
                 ok, detail = _sip_reload_asterisk()
