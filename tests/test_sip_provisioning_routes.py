@@ -575,3 +575,15 @@ class TestStartupProvision:
         app._sip_startup_provision(attempts=4, delay=0, sleep=lambda s: None)
         assert calls == [1]
         assert any(l == "WARN" and "database is locked" in m for l, m in logged)
+
+
+def test_provision_error_text_stays_out_of_responses():
+    """Exception/AMI text from provisioning goes to the journal, never the
+    client (CodeQL py/stack-trace-exposure)."""
+    prov = {"ok": False, "accounts": 1, "reloaded": False, "included": True,
+            "node": "643930", "error": "AMI reload failed: [Errno 111] /secret/path",
+            "detail": "AMI reload failed: [Errno 111] /secret/path"}
+    body = app._users_sip_response({"ok": True}, prov)
+    assert "/secret/path" not in repr(body)
+    assert body["sip"]["ok"] is False and "journal" in body["warning"]
+    assert "/secret/path" not in repr(app._sip_provision_public(prov))
