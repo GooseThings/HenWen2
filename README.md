@@ -1,7 +1,6 @@
 # HenWen 2.0 — AllStarLink 3 Node Manager & Kiosk
 
-A browser-based manager and public kiosk display for an AllStarLink 3 node,
-running as a systemd service next to Asterisk.
+A browser-based node manager with a simple, easy to use, web kiosk that is rich with features and supports a full duplex web transciever. Deploys as an add-on for a new or existing AllStarLink 3 node.
 
 **What's new in 2.0:** listening and transmitting from the browser are a real
 VoIP call into the node. Each account with a callsign gets its own SIP login,
