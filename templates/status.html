@@ -4934,6 +4934,7 @@ async function refreshBoard() {
     var nodes = data.nodes || [];
     window._lastBoardNodes = nodes;
     _unkeyBeepWatch(nodes);
+    setTimeout(_listenRetryCheck, 0);   /* the node answered: resume a Listen that gave up */
     var nc = document.getElementById('node-info');
     if (!nodes.length) {
       nc.innerHTML = '<div class="node-info-msg">No nodes configured</div>';
@@ -8473,6 +8474,24 @@ var _listenRenewTimer= null;   // safety-valve reconnect (30 min)
 var _listenRateTimer = null;   // rate-control interval
 var _listenStartTimer= null;   // startup watchdog — abort if no stream within N seconds
 var _LISTEN_START_MS = 12000;  // give up on a stalled connection after 12 s
+/* Whether any audio-setup request of the current attempt got an HTTP answer.
+   If none did when the watchdog fires (or a setup fetch rejects), the node
+   itself was unreachable -- a phone switching Wi-Fi/cellular, a tab Chrome
+   froze -- which is not the same failure as a network that answers HTTP but
+   blocks the stream, and gets its own message and an automatic retry. */
+var _listenServerHeard = false;
+/* Set when Listen gave up because the node was unreachable: {since, tries}.
+   _listenRetryCheck() restarts Listen once the board poll reaches the node
+   again. Cleared by any Listen/Stop press, by audio playing, or after
+   _LISTEN_RETRY_WINDOW_MS / _LISTEN_RETRY_MAX tries. */
+var _listenRetry = null;
+/* Bumped by _stopListen(). A setup fetch whose answer arrives after its
+   attempt was stopped (the watchdog gave up; a frozen tab's queued requests
+   all landing on resume) must not start audio behind the user's back, or
+   alongside the retry. */
+var _listenAttempt = 0;
+var _LISTEN_RETRY_WINDOW_MS = 10 * 60 * 1000;
+var _LISTEN_RETRY_MAX = 5;
 
 /* Low-latency (WebSocket) mode state — see _doStartListenWS(). Kept
    separate from the MSE-mode vars above rather than reusing them, since
@@ -8604,6 +8623,7 @@ function _txDisarmForRxStop(silent) {
 }
 
 function toggleListen() {
+  _listenRetry = null;   /* a press, either way, replaces any pending auto-retry */
   if (_listenActive) { _stopListen(); _txDisarmForRxStop(); return; }
   /* Fresh manual start: relearn the link's cushion from the baseline.
      (Auto-reconnects call _startListen directly and keep the learned value.) */
@@ -8663,6 +8683,7 @@ function _startListen(manual) {
   audio.onloadstart = null;
   audio.onerror     = null;
   _listenArmWatchdog();
+  var attempt = _listenAttempt;
 
   /* HenWen 2.0: the server decides per session whether audio is one native
      call (this account's own SIP identity) or the 1.x stream. See
@@ -8672,6 +8693,8 @@ function _startListen(manual) {
      again at once, e.g. from a different computer. */
   apiFetch('/api/audio/session' + (manual === true ? '?manual=1' : ''))
     .then(function(r) {
+      if (attempt !== _listenAttempt) return null;   /* stopped meanwhile */
+      _listenServerHeard = true;
       if (r.status === 401) {
         if (_listenStartTimer) { clearTimeout(_listenStartTimer); _listenStartTimer = null; }
         _listenSetBtn('<svg class="icon"><use href="#icon-headphones"></use></svg> Listen', '', false);
@@ -8714,6 +8737,7 @@ function _startListen(manual) {
       _startListenLegacy(audio, node);
     })
     .catch(function() {
+      if (attempt !== _listenAttempt) return;
       /* An old/odd server answer is no reason to withhold audio. */
       _startListenLegacy(audio, node);
     });
@@ -8724,15 +8748,47 @@ function _startListen(manual) {
    "... Connecting" forever (e.g. when a network blocks the live stream). */
 function _listenArmWatchdog() {
   if (_listenStartTimer) clearTimeout(_listenStartTimer);
+  _listenServerHeard = false;
   _listenStartTimer = setTimeout(function() {
     _listenStartTimer = null;
     if (_listenActive) return;
-    console.warn('[AUDIO] startup watchdog fired — no stream after ' + _LISTEN_START_MS + 'ms');
+    console.warn('[AUDIO] startup watchdog fired — no stream after ' + _LISTEN_START_MS + 'ms' +
+                 (_listenServerHeard ? '' : ' (node never answered)'));
     _stopListen();
     _txDisarmForRxStop(true);  // its own toast below already explains why
     _listenSetBtn('<svg class="icon"><use href="#icon-headphones"></use></svg> Listen', '', false);
+    if (!_listenServerHeard) { _listenNodeUnreachable(); return; }
     sbToast('Audio did not start — your network may be blocking the live stream. Try again, or use a different connection.', false);
   }, _LISTEN_START_MS);
+}
+
+/* Listen gave up without the node ever answering. Say so, and arm the
+   automatic retry (kept from an earlier give-up, so its window and try
+   count keep running rather than restarting on every failure). */
+function _listenNodeUnreachable() {
+  if (!_listenRetry) _listenRetry = {since: Date.now(), tries: 0};
+  sbToast('Lost connection to the node. Audio will reconnect when it can reach the node again.', false);
+}
+
+/* Called after each successful board poll, i.e. whenever the node is
+   reachable again (the poll also runs on regained visibility and on the
+   browser's 'online' event). */
+function _listenRetryCheck() {
+  if (!_listenRetry) return;
+  if (_listenActive) { _listenRetry = null; return; }
+  if (_listenStartTimer || (window._sip && _sip.session)) return;   /* an attempt is in flight */
+  var age = Date.now() - _listenRetry.since;
+  if (age > _LISTEN_RETRY_WINDOW_MS || _listenRetry.tries >= _LISTEN_RETRY_MAX) {
+    _listenRetry = null;
+    return;
+  }
+  _listenRetry.tries++;
+  var node = (window._lastBoardNodes && window._lastBoardNodes[0])
+             ? window._lastBoardNodes[0].node : '';
+  _audioClientLog(node, 'listen-retry', 'node unreachable for ' + Math.round(age / 1000) +
+                  ' s, try ' + _listenRetry.tries);
+  sbToast('Connection to the node is back — reconnecting audio', false);
+  _startListen();
 }
 
 /* The 1.x streaming path, unchanged: a server-side capture of the node's
@@ -8741,8 +8797,11 @@ function _listenArmWatchdog() {
    connect (decision D3: STUN plus this fallback, instrumented). */
 function _startListenLegacy(audio, node) {
   if (!_listenStartTimer) _listenArmWatchdog();
+  var attempt = _listenAttempt;
   apiFetch('/api/audio/check/' + node)
     .then(function(r) {
+      if (attempt !== _listenAttempt) return null;   /* stopped meanwhile */
+      _listenServerHeard = true;
       if (r.status === 401) {
         if (_listenStartTimer) { clearTimeout(_listenStartTimer); _listenStartTimer = null; }
         _listenSetBtn('<svg class="icon"><use href="#icon-headphones"></use></svg> Listen', '', false);
@@ -8762,8 +8821,11 @@ function _startListenLegacy(audio, node) {
       _doStartListen(audio, node, d.rx_audio_path || 'legacy');
     })
     .catch(function(e) {
+      if (attempt !== _listenAttempt) return;
       if (_listenStartTimer) { clearTimeout(_listenStartTimer); _listenStartTimer = null; }
       _listenSetBtn('<svg class="icon"><use href="#icon-headphones"></use></svg> Listen', '', false);
+      /* A fetch that rejected before any answer is a network failure. */
+      if (!_listenServerHeard) { _listenNodeUnreachable(); return; }
       sbToast('Check failed: ' + e.message, false);
     });
 }
@@ -9809,6 +9871,7 @@ function _muteUpdateBtn(listenActive) {
 var _guestUpgradeTimer = null;   /* see _kioskLoginComplete() */
 
 function _stopListen() {
+  _listenAttempt++;
   if (_guestUpgradeTimer) { clearTimeout(_guestUpgradeTimer); _guestUpgradeTimer = null; }
   var wasSip = _sipTeardown();   /* no-op when the 1.x path was in use */
   if (_listenStartTimer) { clearTimeout(_listenStartTimer);  _listenStartTimer = null; }
@@ -10763,6 +10826,10 @@ setInterval(fetchNets,       60000);   /* net schedule list every 60s — the we
 document.addEventListener('visibilitychange', function() {
   if (document.visibilityState === 'visible') refreshBoard();
 });
+/* Back online (e.g. a phone that dropped between Wi-Fi and cellular): poll
+   now rather than at the next tick, which also resumes a Listen that gave
+   up while the node was unreachable (_listenRetryCheck). */
+window.addEventListener('online', function() { refreshBoard(); });
 </script>
 </body>
 </html>
