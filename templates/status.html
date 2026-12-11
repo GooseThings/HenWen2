@@ -1904,11 +1904,11 @@ button.idle-badge.idle-pressing { border-color: rgba(224,68,68,.5); }
                "setting saved" note follows them and wraps under on a narrow card. -->
           <div style="display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap">
             <button type="button" class="sb-btn btmic" id="tx-agc-btn"
-                    title="Off (default): the manual gain slider above controls level, but Android's Bluetooth call-audio routing does not engage, so a paired Bluetooth/car mic and speaker are not used for TX — only the phone's own mic. On: lets Android route TX through a connected Bluetooth/car mic and speaker (useful for Android Auto), but Android's own automatic gain control takes over the mic instead, so the slider above no longer affects level and a hot mic can clip; if it does, lower your phone's Bluetooth mic volume rather than the slider. Takes effect next time you arm TX.">
+                    title="Off (default): the manual gain slider above controls level, but Android's Bluetooth call-audio routing does not engage, so a paired Bluetooth/car mic and speaker are not used for TX — only the phone's own mic. On: lets Android route TX through a connected Bluetooth/car mic and speaker (useful for Android Auto), but Android's own automatic gain control takes over the mic instead, so the slider above no longer affects level and a hot mic can clip; if it does, lower your phone's Bluetooth mic volume rather than the slider. Applies to the live call at once.">
               <svg class="icon"><use href="#icon-headphones"></use></svg> BT/Car Mic: <span id="tx-agc-btn-state">Off</span>
             </button>
             <button type="button" class="sb-btn btmic" id="tx-exp-btn"
-                    title="Pick the mic/speaker device and override each audio-processing flag independently, to see which combination makes Android route to a Bluetooth/Android Auto mic. Changes take effect next time you arm TX.">
+                    title="Pick the mic/speaker device and override each audio-processing flag independently, to see which combination makes Android route to a Bluetooth/Android Auto mic, or to switch an Android phone between speakerphone and earpiece. Changes apply to the live call at once.">
               <svg class="icon"><use href="#icon-headphones"></use></svg> Audio Sources
             </button>
             <button type="button" class="sb-btn btmic on" id="tx-ct-btn"
@@ -1918,8 +1918,7 @@ button.idle-badge.idle-pressing { border-color: rgba(224,68,68,.5); }
             <select id="tx-ct-sel" class="ct-sel" aria-label="Browser courtesy tone"
                     title="Which courtesy tone this browser plays. Picking one plays it so you can hear it. Saved in this browser."></select>
             <div id="tx-agc-msg" style="font-size:0.7rem;color:var(--text2);line-height:1.3;display:none">
-              <div>Bluetooth mic setting saved</div>
-              <div>Re-arm TX for it to take effect</div>
+              Bluetooth mic setting saved
             </div>
           </div>
           <div id="tx-exp-panel">
@@ -1952,7 +1951,7 @@ button.idle-badge.idle-pressing { border-color: rgba(224,68,68,.5); }
               <button type="button" class="sb-btn" id="tx-exp-probe">Probe mic (3s)</button>
               <button type="button" class="sb-btn" id="tx-exp-reset">Reset</button>
             </div>
-            <div class="exp-note">Mic settings apply next time you arm TX (re-arm after changing). Speaker applies to the Listen player only. On Android Chrome the device lists are often just &ldquo;default&rdquo;, and Bluetooth/car audio usually can&rsquo;t be picked directly &mdash; it engages as a side effect of echo cancellation. Use Probe to see what the phone actually gives you; results are also logged to the server journal.</div>
+            <div class="exp-note">Mic settings apply to the live call as soon as you change them. <b>Android phone on the earpiece?</b> Set Mic device to &ldquo;Speakerphone&rdquo;: on Android, Chrome picks the call&rsquo;s speaker from the mic device (&ldquo;Headset earpiece&rdquo; and &ldquo;Bluetooth headset&rdquo; work the same way), and the Speaker list below usually offers only &ldquo;default&rdquo;. Speaker applies to the Listen player only. Bluetooth/car audio can also engage as a side effect of echo cancellation. Use Probe to see what the phone actually gives you; results are also logged to the server journal.</div>
             <div id="tx-exp-out"></div>
           </div>
           <div id="tx-status" style="font-size:0.75rem;color:var(--accent);min-height:1em"></div>
@@ -7817,6 +7816,121 @@ function _txReleaseMic() {
   _tx.analyser = null;
 }
 
+/* Apply a changed mic setting (Audio Sources, BT/Car Mic) to the call that
+   is up right now, instead of asking for a re-arm: a one-call Listen
+   session has no Arm TX button, so "re-arm" was impossible there. Builds a
+   fresh mic chain and swaps it onto the call's sender with replaceTrack(),
+   which needs no renegotiation. On Android this is also what moves the
+   call's audio route: Chrome lists "Speakerphone", "Headset earpiece" and
+   "Bluetooth headset" as input devices, and opening one selects the
+   communication route for playback as well as capture.
+   Resolves 'live' (applied), 'none' (no call with a mic to apply it to;
+   the setting is read on the next call) or 'failed'. */
+var _txReapplyQueue = Promise.resolve();
+function _txReapplyMicLive() {
+  /* One at a time: two quick changes running side by side would each save
+     the same "old" chain and the first replacement would never be
+     released. Each run reads the settings as they are when it starts, so
+     the last change still wins. */
+  var p = _txReapplyQueue.then(_txReapplyMicOnce, _txReapplyMicOnce);
+  _txReapplyQueue = p.catch(function() {});
+  return p;
+}
+
+function _txMicChainSnapshot() {
+  return { raw: _tx.rawStream, ctx: _tx.audioCtx, gain: _tx.gainNode, an: _tx.analyser };
+}
+function _txMicChainRelease(c) {
+  try { if (c.raw) c.raw.getTracks().forEach(function(t) { t.stop(); }); } catch (e) {}
+  try { if (c.ctx && c.ctx.state !== 'closed') c.ctx.close(); } catch (e) {}
+}
+
+function _txReapplyMicOnce() {
+  var sess = _txActiveSession();
+  var sipCall = !!(window._sip && _sip.session && sess === _sip.session);
+  /* A listen-only or mic-refused one-call session sends a silent track and
+     never asks for the mic; don't start asking now. */
+  if (!sess || !sess.connection || (sipCall && !_sip.micOk) || !_tx.rawStream) {
+    return Promise.resolve('none');
+  }
+  var sender = null;
+  try {
+    sender = sess.connection.getSenders().filter(function(s) {
+      return s.track ? s.track.kind === 'audio' : true;
+    })[0] || null;
+  } catch (e) {}
+  if (!sender || typeof sender.replaceTrack !== 'function') return Promise.resolve('none');
+  var current = function() { return _txActiveSession() === sess; };
+  var old = _txMicChainSnapshot();
+  var oldAlive = true;
+  var replaceFailed = false;
+
+  /* The call ended while this ran. Its teardown released whatever _tx held
+     at that moment, which may have been either chain: release both, and
+     clear _tx if it still points at one of them. */
+  function abandon(neu) {
+    if (neu) _txMicChainRelease(neu);
+    _txMicChainRelease(old);
+    if (_tx.rawStream && (_tx.rawStream === old.raw || (neu && _tx.rawStream === neu.raw))) {
+      _txReleaseMic();
+    }
+    return 'none';
+  }
+
+  function swapIn() {
+    return _txBuildMicChain().then(function(stream) {
+      var neu = _txMicChainSnapshot();
+      if (!current()) return abandon(neu);
+      return sender.replaceTrack(stream.getAudioTracks()[0]).then(function() {
+        if (!current()) return abandon(neu);
+        _txMicChainRelease(old);
+        _listenRecoverAfterRouteChange();
+        return 'live';
+      }, function(err) {
+        if (!current()) return abandon(neu);
+        replaceFailed = true;
+        /* replaceTrack refused: drop the new chain, keep the call on the
+           old one (if it is still open). */
+        _txMicChainRelease(neu);
+        if (oldAlive) {
+          _tx.rawStream = old.raw; _tx.audioCtx = old.ctx; _tx.gainNode = old.gain; _tx.analyser = old.an;
+          if (old.an) _txStartMeter();
+        } else {
+          _txReleaseMic();
+        }
+        throw err;
+      });
+    });
+  }
+
+  /* New chain first, old one released only once the call carries the new
+     track, so a failed open leaves the call on the mic it had. Some Android
+     builds refuse a second capture stream while one is open: then release
+     the old one and try once more. A failed getUserMedia leaves _tx as it
+     was (_txBuildMicChain assigns only after it succeeds). */
+  return swapIn().catch(function(err) {
+    if (!current()) return abandon(null);
+    if (replaceFailed || !oldAlive) throw err;  /* only a failed mic open is retried */
+    _txDiag('mic-reapply-retry', (err && err.name) + ' ' + (err && err.message));
+    _txMicChainRelease(old);
+    oldAlive = false;
+    return swapIn();
+  }).then(function(r) {
+    if (r === 'live') _txDiag('mic-reapply', 'ok');
+    return r;
+  }, function(err) {
+    _txDiag('mic-reapply-err', (err && err.name) + ' ' + (err && err.message));
+    return 'failed';
+  });
+}
+
+/* The line shown after a mic setting changes, for whichever outcome. */
+function _txReapplyMsg(r) {
+  if (r === 'live') return 'Applied to the live call.';
+  if (r === 'failed') return 'Could not reopen the microphone with that setting. Stop and start Listen (or re-arm TX) to retry.';
+  return 'Saved. Used the next time you Listen or arm TX.';
+}
+
 /* Drop the call/UA and disable the PTT, leaving the bar's last status
    readable. Listen is left exactly as the user has it (just unmuted). */
 function _txTeardown() {
@@ -8004,9 +8118,8 @@ function _unkeyBeepWatch(nodes) {
     if (_tx.gainNode) _tx.gainNode.gain.value = gain.value / 100;
   });
 
-  /* Only read at arm time (_txBuildMicChain), so this just persists the
-     preference and reminds the operator it isn't live on an already-armed
-     call — matching the tooltip on the button itself. A real .sb-btn
+  /* Read by _txBuildMicChain(); a change is re-applied to the live call
+     by _txReapplyMicLive() and the outcome shown next to the button. A real .sb-btn
      toggle (not a native checkbox) so it matches the size/layout/color
      conventions of the Connect/Monitor/Fav buttons above it, including the
      mobile touch-target bump — see the .sb-btn.btmic rule near .sb-btn.fav. */
@@ -8064,7 +8177,13 @@ function _unkeyBeepWatch(nodes) {
        that window looked like the reminder didn't work at all). Cleared
        on the next arm (armTx()) once the setting has actually taken
        effect. */
-    if (agcMsg) agcMsg.style.display = '';
+    if (agcMsg) {
+      agcMsg.textContent = 'Bluetooth mic setting saved. Applying…';
+      agcMsg.style.display = '';
+      _txReapplyMicLive().then(function(r) {
+        agcMsg.textContent = 'Bluetooth mic setting saved. ' + _txReapplyMsg(r);
+      });
+    }
   });
 
   /* ---- Experimental audio sources menu ---- */
@@ -8147,7 +8266,9 @@ function _unkeyBeepWatch(nodes) {
       }
       expLog('Found ' + ins.length + ' input(s), ' + outs.length + ' output(s).\n' +
              'In: ' + (ins.map(function(d) { return d.label || '?'; }).join(' | ') || 'none') + '\n' +
-             'Out: ' + (outs.map(function(d) { return d.label || '?'; }).join(' | ') || 'none (normal on Android Chrome)'));
+             'Out: ' + (outs.map(function(d) { return d.label || '?'; }).join(' | ') || 'none (normal on Android Chrome)') +
+             (ins.some(function(d) { return d.label === 'Speakerphone'; })
+               ? '\nAndroid: set Mic device to "Speakerphone" to hear the call on the loudspeaker.' : ''));
       _txDiag('exp-devices', 'in=' + ins.length + ' out=' + outs.length + ' ' +
               ins.map(function(d) { return d.label || '?'; }).join('|'));
     }).catch(function(err) { expLog('Scan failed: ' + (err && err.name || err)); });
@@ -8160,7 +8281,8 @@ function _unkeyBeepWatch(nodes) {
           applySink().then(function(ok) { expLog(ok ? 'Listen speaker set.' : 'setSinkId not supported here.'); })
                      .catch(function(err) { expLog('setSinkId failed: ' + (err && err.name || err)); });
         } else {
-          expLog('Saved. Re-arm TX for the change to take effect.');
+          expLog('Saved. Applying…');
+          _txReapplyMicLive().then(function(r) { expLog(_txReapplyMsg(r)); });
         }
       });
     })(fk);
@@ -8181,7 +8303,8 @@ function _unkeyBeepWatch(nodes) {
     try { localStorage.removeItem('henwen-tx-exp'); } catch (e) {}
     for (var rk in fields) document.getElementById(fields[rk]).value = _TX_EXP_DEFAULTS[rk];
     applySink().catch(function() {});
-    expLog('Reset to defaults. Re-arm TX for mic changes to take effect.');
+    expLog('Reset to defaults. Applying…');
+    _txReapplyMicLive().then(function(r) { expLog('Reset to defaults. ' + _txReapplyMsg(r)); });
   });
   document.getElementById('tx-exp-probe').addEventListener('click', function() {
     var btn = this;
