@@ -7850,12 +7850,16 @@ function _txReleaseMic() {
    Resolves 'live' (applied), 'none' (no call with a mic to apply it to;
    the setting is read on the next call) or 'failed'. */
 var _txReapplyQueue = Promise.resolve();
+var _txReapplySeq = 0;
 function _txReapplyMicLive() {
   /* One at a time: two quick changes running side by side would each save
      the same "old" chain and the first replacement would never be
-     released. Each run reads the settings as they are when it starts, so
-     the last change still wins. */
-  var p = _txReapplyQueue.then(_txReapplyMicOnce, _txReapplyMicOnce);
+     released. Each request carries the settings saved when it was made,
+     and a sequence number so a failing request can tell whether a newer
+     change is already waiting (see _txReapplyMicOnce's rollback). */
+  var prefs = _txPrefsNow(), seq = ++_txReapplySeq;
+  var run = function() { return _txReapplyMicOnce(prefs, seq); };
+  var p = _txReapplyQueue.then(run, run);
   _txReapplyQueue = p.catch(function() {});
   return p;
 }
@@ -7901,7 +7905,8 @@ function _txMicLostOnCall(sess, sender) {
    (the new setting could not be opened: the call is on the previous one,
    which is saved back so the menu shows what is in use) or 'lost' (no mic
    could be opened at all; see _txMicLostOnCall). */
-function _txReapplyMicOnce() {
+function _txReapplyMicOnce(prefs, seq) {
+  prefs = prefs || _txPrefsNow();
   var sess = _txActiveSession();
   var sipCall = !!(window._sip && _sip.session && sess === _sip.session);
   /* A listen-only or mic-refused one-call session sends a silent track and
@@ -7965,20 +7970,24 @@ function _txReapplyMicOnce() {
      builds refuse a second capture stream while one is open: then release
      the old one and try once more. A failed getUserMedia leaves _tx as it
      was (_txBuildMicChain assigns only after it succeeds). */
-  return swapIn().catch(function(err) {
+  return swapIn(prefs).catch(function(err) {
     if (!current()) return abandon(null);
     if (replaceFailed) throw err;  /* only a failed mic open is retried */
     _txDiag('mic-reapply-retry', (err && err.name) + ' ' + (err && err.message));
     _txMicChainRelease(old);
     oldAlive = false;
-    return swapIn();
+    return swapIn(prefs);
   }).then(function(r) {
     if (r === 'live') _txDiag('mic-reapply', 'ok');
     return r;
   }, function(err) {
     if (!current()) return abandon(null);
     _txDiag('mic-reapply-err', (err && err.name) + ' ' + (err && err.message));
-    _txSavePrefs(oldPrefs);
+    /* Save the settings in use back, unless the user has made a newer
+       change since this one: that change is saved and queued behind this
+       run, and rolling it back would make it apply the old settings and
+       report success. */
+    if (!seq || seq === _txReapplySeq) _txSavePrefs(oldPrefs);
     /* Still on the old mic: nothing more to do. */
     if (oldAlive && _tx.rawStream === old.raw) return 'reverted';
     /* The old mic was closed for the retry: reopen it as it was. */
