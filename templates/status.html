@@ -7826,7 +7826,26 @@ function _txReleaseMic() {
    communication route for playback as well as capture.
    Resolves 'live' (applied), 'none' (no call with a mic to apply it to;
    the setting is read on the next call) or 'failed'. */
+var _txReapplyQueue = Promise.resolve();
 function _txReapplyMicLive() {
+  /* One at a time: two quick changes running side by side would each save
+     the same "old" chain and the first replacement would never be
+     released. Each run reads the settings as they are when it starts, so
+     the last change still wins. */
+  var p = _txReapplyQueue.then(_txReapplyMicOnce, _txReapplyMicOnce);
+  _txReapplyQueue = p.catch(function() {});
+  return p;
+}
+
+function _txMicChainSnapshot() {
+  return { raw: _tx.rawStream, ctx: _tx.audioCtx, gain: _tx.gainNode, an: _tx.analyser };
+}
+function _txMicChainRelease(c) {
+  try { if (c.raw) c.raw.getTracks().forEach(function(t) { t.stop(); }); } catch (e) {}
+  try { if (c.ctx && c.ctx.state !== 'closed') c.ctx.close(); } catch (e) {}
+}
+
+function _txReapplyMicOnce() {
   var sess = _txActiveSession();
   var sipCall = !!(window._sip && _sip.session && sess === _sip.session);
   /* A listen-only or mic-refused one-call session sends a silent track and
@@ -7841,45 +7860,61 @@ function _txReapplyMicLive() {
     })[0] || null;
   } catch (e) {}
   if (!sender || typeof sender.replaceTrack !== 'function') return Promise.resolve('none');
-  var old = { raw: _tx.rawStream, ctx: _tx.audioCtx, gain: _tx.gainNode, an: _tx.analyser };
-  function releaseOld() {
-    try { old.raw.getTracks().forEach(function(t) { t.stop(); }); } catch (e) {}
-    try { if (old.ctx) old.ctx.close(); } catch (e) {}
-  }
-  function swap(stream) {
-    if (_txActiveSession() !== sess) {
-      /* The call ended while the mic opened; its teardown released the old
-         chain already, so this new one is the only thing left holding the
-         mic. */
-      try { stream.getTracks().forEach(function(t) { t.stop(); }); } catch (e) {}
+  var current = function() { return _txActiveSession() === sess; };
+  var old = _txMicChainSnapshot();
+  var oldAlive = true;
+  var replaceFailed = false;
+
+  /* The call ended while this ran. Its teardown released whatever _tx held
+     at that moment, which may have been either chain: release both, and
+     clear _tx if it still points at one of them. */
+  function abandon(neu) {
+    if (neu) _txMicChainRelease(neu);
+    _txMicChainRelease(old);
+    if (_tx.rawStream && (_tx.rawStream === old.raw || (neu && _tx.rawStream === neu.raw))) {
       _txReleaseMic();
-      return Promise.resolve('none');
     }
-    return sender.replaceTrack(stream.getAudioTracks()[0]).then(function() {
-      _listenRecoverAfterRouteChange();
-      return 'live';
+    return 'none';
+  }
+
+  function swapIn() {
+    return _txBuildMicChain().then(function(stream) {
+      var neu = _txMicChainSnapshot();
+      if (!current()) return abandon(neu);
+      return sender.replaceTrack(stream.getAudioTracks()[0]).then(function() {
+        if (!current()) return abandon(neu);
+        _txMicChainRelease(old);
+        _listenRecoverAfterRouteChange();
+        return 'live';
+      }, function(err) {
+        if (!current()) return abandon(neu);
+        replaceFailed = true;
+        /* replaceTrack refused: drop the new chain, keep the call on the
+           old one (if it is still open). */
+        _txMicChainRelease(neu);
+        if (oldAlive) {
+          _tx.rawStream = old.raw; _tx.audioCtx = old.ctx; _tx.gainNode = old.gain; _tx.analyser = old.an;
+          if (old.an) _txStartMeter();
+        } else {
+          _txReleaseMic();
+        }
+        throw err;
+      });
     });
   }
+
   /* New chain first, old one released only once the call carries the new
      track, so a failed open leaves the call on the mic it had. Some Android
      builds refuse a second capture stream while one is open: then release
-     the old one and try once more. */
-  return _txBuildMicChain().then(function(stream) {
-    return swap(stream).then(function(r) {
-      if (r === 'live') releaseOld();
-      return r;
-    }, function(err) {
-      /* replaceTrack refused: drop the new chain, keep the call on the old. */
-      _txReleaseMic();
-      _tx.rawStream = old.raw; _tx.audioCtx = old.ctx; _tx.gainNode = old.gain; _tx.analyser = old.an;
-      if (old.an) _txStartMeter();
-      throw err;
-    });
-  }, function(err) {
-    _tx.rawStream = old.raw; _tx.audioCtx = old.ctx; _tx.gainNode = old.gain; _tx.analyser = old.an;
+     the old one and try once more. A failed getUserMedia leaves _tx as it
+     was (_txBuildMicChain assigns only after it succeeds). */
+  return swapIn().catch(function(err) {
+    if (!current()) return abandon(null);
+    if (replaceFailed || !oldAlive) throw err;  /* only a failed mic open is retried */
     _txDiag('mic-reapply-retry', (err && err.name) + ' ' + (err && err.message));
-    releaseOld();
-    return _txBuildMicChain().then(swap);
+    _txMicChainRelease(old);
+    oldAlive = false;
+    return swapIn();
   }).then(function(r) {
     if (r === 'live') _txDiag('mic-reapply', 'ok');
     return r;
