@@ -38,6 +38,9 @@ def _world(tmp_path, monkeypatch):
                         lambda: (calls.__setitem__("reload", calls["reload"] + 1) or (True, "ok")))
     monkeypatch.setattr(app, "_sip_hangup_endpoint_channels",
                         lambda ep: calls["hangup"].append(ep) or 0)
+    monkeypatch.setattr(app, "_sip_hangup_endpoint_channels_detail",
+                        lambda ep: calls["hangup"].append(ep) or {"found": 0, "hung": 0, "error": None})
+    app._sip_heal_last[0] = 0.0
     monkeypatch.setattr(app, "sip_include_status", lambda *a, **k: {"ready": True})
     monkeypatch.setattr(app, "lookup_node", lambda n: {"callsign": "WE8CHZ"})
     # What Asterisk has loaded: Pm by default; tests for the stale case override.
@@ -193,6 +196,32 @@ class TestSessionRoute:
         assert b["sip"] is None and b["reason"] == "listen_only"
         assert "AbCdEf" not in client.get("/api/audio/session").get_data(as_text=True)
 
+    def test_demoted_session_still_checked(self, client, create_user, fresh_db, monkeypatch, _world):
+        """The cookie still says superuser after a demotion; the stored role
+        decides, so the stale-P check runs and the credential is withheld."""
+        create_user("owner1", role="owner")
+        uid = _user(fresh_db, "lo", "listeners-password1", callsign="K8DIY", listen_only=1,
+                    role="superuser")
+        _login(client, "lo", "listeners-password1")
+        fresh_db.execute("UPDATE users SET role='user' WHERE id=?", (uid,))
+        fresh_db.commit()
+        monkeypatch.setattr(app, "_sip_loaded_rpt_mode", lambda ctx, node: "P")
+        b = client.get("/api/audio/session").get_json()
+        assert b["sip"] is None and b["reason"] == "listen_only"
+
+    def test_stale_context_heals_at_most_once_a_minute(self, client, create_user, fresh_db,
+                                                        monkeypatch):
+        monkeypatch.setattr(app, "_sip_loaded_rpt_mode", lambda ctx, node: "P")
+        forced = []
+        monkeypatch.setattr(app, "sip_provision_accounts",
+                            lambda reason="", force_reload=False, db=None: forced.append(force_reload) or {})
+        create_user("owner1", role="owner")
+        _user(fresh_db, "lo", "listeners-password1", callsign="K8DIY", listen_only=1)
+        _login(client, "lo", "listeners-password1")
+        client.get("/api/audio/session")
+        client.get("/api/audio/session")
+        assert forced == [True]
+
     @pytest.mark.parametrize("loaded", ["P", None])
     def test_anonymous_401_until_guest_context_loaded(self, client, create_user, fresh_db,
                                                       monkeypatch, loaded):
@@ -275,17 +304,39 @@ class TestOwnerRoute:
         assert "Rpt(643930,Pm,WE8CHZ-LISTENER)" in dp and "> 3]" in dp
         assert "[henwen-listener]" in open(app.SIP_USERS_CONF).read()
 
-    def test_disable_removes_endpoint_rotates_secret_and_hangs_up(self, client, create_user, fresh_db, _world):
+    def test_disable_removes_endpoint_rotates_secret_and_hangs_up(self, client, create_user, fresh_db,
+                                                                  _world, monkeypatch):
         create_user("owner1", role="owner")
         _login(client, "owner1")
         client.post("/api/anon-listen", json={"enabled": True})
         first = app.anon_listen_settings()["secret"]
-        assert client.post("/api/anon-listen", json={"enabled": False}).status_code == 200
+        monkeypatch.setattr(app, "_sip_loaded_rpt_mode", lambda ctx, node: None)   # context gone
+        r = client.post("/api/anon-listen", json={"enabled": False})
+        assert r.status_code == 200 and "warning" not in r.get_json()
         assert "henwen-listener" not in open(app.SIP_USERS_CONF).read()
         assert app.anon_listen_settings()["secret"] == ""
         assert _world["hangup"] == ["henwen-listener"]
         client.post("/api/anon-listen", json={"enabled": True})
         assert app.anon_listen_settings()["secret"] not in ("", first)
+
+    def test_repeated_off_retries_reload_and_hangup(self, client, create_user, fresh_db,
+                                                     _world, monkeypatch):
+        """A failed shutdown must be retryable: every Off save forces the
+        reload and the hangup, and says so while the context is still loaded."""
+        create_user("owner1", role="owner")
+        _login(client, "owner1")
+        client.post("/api/anon-listen", json={"enabled": True})
+        _world["hangup"].clear()
+        reloads = _world["reload"]
+        # First Off: Asterisk still has the guest context (reload didn't take).
+        r1 = client.post("/api/anon-listen", json={"enabled": False}).get_json()
+        assert "save Off again" in r1["warning"]
+        # Second Off: files unchanged, setting already off -- still retried.
+        monkeypatch.setattr(app, "_sip_loaded_rpt_mode", lambda ctx, node: None)
+        r2 = client.post("/api/anon-listen", json={"enabled": False}).get_json()
+        assert "warning" not in r2
+        assert _world["hangup"] == ["henwen-listener", "henwen-listener"]
+        assert _world["reload"] == reloads + 2
 
     @pytest.mark.parametrize("bad", [0, 51, "x"])
     def test_cap_validated(self, client, create_user, bad):

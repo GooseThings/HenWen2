@@ -9411,6 +9411,21 @@ def _sip_loaded_rpt_mode_clear():
 _sip_loaded_rpt_mode.cache_clear = _sip_loaded_rpt_mode_clear
 
 
+_sip_heal_last = [0.0]
+SIP_HEAL_MIN_INTERVAL = 60
+
+
+def _sip_heal_stale_dialplan():
+    """Asterisk's loaded dialplan disagrees with what HenWen rendered (a
+    reload failed earlier and the files have not changed since, so nothing
+    would retry it). Force one re-provision, at most once a minute."""
+    now = time.time()
+    if now - _sip_heal_last[0] < SIP_HEAL_MIN_INTERVAL:
+        return None
+    _sip_heal_last[0] = now
+    return sip_provision_accounts("loaded dialplan stale", force_reload=True)
+
+
 def _anon_audio_session(node):
     """/api/audio/session for a visitor who is not logged in (issue #60):
     the shared guest credential when the owner has turned guest listening on
@@ -9478,9 +9493,12 @@ def api_audio_session():
     rx_path = (_get_rx_audio_config() or RX_AUDIO_CONFIG_DEFAULTS)['path']
     body = {"node": node, "legacy_path": rx_path, "sip": None, "identity": None,
             "can_tx": False}
-    urow = get_db().execute("SELECT listen_only, callsign, sip_secret FROM users WHERE id=?",
+    urow = get_db().execute("SELECT role, listen_only, callsign, sip_secret FROM users WHERE id=?",
                             (session.get('user_id'),)).fetchone()
-    listen_only = bool(session.get('role') == 'user' and urow and urow["listen_only"])
+    # The stored role, not the cookie's: an account demoted while logged in
+    # still carries its old role in the session, and listen-only must follow
+    # the same rule the renderer uses (_sip_identity_rows()).
+    listen_only = bool(urow and urow["role"] == "user" and urow["listen_only"])
     locked = session.get('role') != 'owner' and is_any_node_locked()
     kick = _sip_kick_remaining(urow["callsign"] if urow else None)
     by_self = bool(kick) and _sip_kicked_by(urow["callsign"]).lower() == \
@@ -9507,6 +9525,7 @@ def api_audio_session():
             # stream, as it did before listen-only was enforced in the call.
             log("WARN", f"[AUDIO] Listen-only {ident['callsign']}: Asterisk has not loaded "
                         f"its Pm context; withholding the SIP credential")
+            _sip_heal_stale_dialplan()
             ident = None
         if ident:
             content = read_conf_file(RPT_CONF_PATH)
@@ -9915,14 +9934,29 @@ def api_anon_listen_set():
         set_setting("anon_listen_secret", "")
     _anon_listen_link_cached.cache_clear()
     by = session.get('username', '?')
-    prov = sip_provision_accounts(f"guest listening {'on' if enabled else 'off'} by {by}")
-    if not enabled and cur["enabled"]:
-        _sip_hangup_endpoint_channels(ANON_LISTEN_ENDPOINT)
+    # Turning it off forces the reload and the hangup on every Off save, not
+    # only the first: if either failed before, the files are already
+    # unchanged and the setting already off, so nothing else would retry it,
+    # and guests holding the old secret could keep calling in.
+    prov = sip_provision_accounts(f"guest listening {'on' if enabled else 'off'} by {by}",
+                                  force_reload=not enabled)
+    warning = None
+    if not enabled:
+        h = _sip_hangup_endpoint_channels_detail(ANON_LISTEN_ENDPOINT)
+        still_loaded = _sip_loaded_rpt_mode(ANON_LISTEN_ENDPOINT, node) if node else None
+        if h["error"] or still_loaded is not None or not prov.get("ok"):
+            warning = ("Guest listening is off in HenWen, but Asterisk may still accept guest "
+                       "calls. See the HenWen log, then save Off again to retry.")
+            log("WARN", f"[SIP] Guest shutdown incomplete: reload_ok={prov.get('ok')} "
+                        f"context_loaded={still_loaded is not None} hangup_error={h['error']}")
     a = anon_listen_settings()
     log("INFO", f"[SIP] Guest listening {'enabled' if enabled else 'disabled'} by {by}"
                 f" (cap {a['max']}, link {a['link_name'] or '-'})")
-    return jsonify(_users_sip_response({"ok": True, "enabled": a["enabled"], "max": a["max"],
-                                        "link_name": a["link_name"]}, prov))
+    body = _users_sip_response({"ok": True, "enabled": a["enabled"], "max": a["max"],
+                                "link_name": a["link_name"]}, prov)
+    if warning:
+        body["warning"] = warning
+    return jsonify(body)
 
 
 @app.route("/api/sip-users/apply", methods=["POST"])
@@ -16471,7 +16505,7 @@ def sip_provision_accounts(reason="", force_reload=False, db=None):
             _sip_session_callsigns.cache_clear()
             _sip_listen_only_callsigns.cache_clear()
             _anon_listen_link_cached.cache_clear()
-            _sip_loaded_rpt_mode.cache_clear()
+            _sip_loaded_rpt_mode_clear()
             result["pjsip_changed"]    = w["pjsip_changed"]
             result["dialplan_changed"] = w["dialplan_changed"]
             inc = sip_include_status()
