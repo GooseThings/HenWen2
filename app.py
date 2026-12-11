@@ -6775,14 +6775,28 @@ def _parse_parrot_mode(lines):
     return None
 
 
-@_ttl_cached(PARROT_STATUS_TTL)
+_parrot_refresh_lock = threading.Lock()
+
+
 def get_parrot_nodes():
     """Local nodes with parrot mode on, for the kiosk banner and Manager's
     warning (issue #34). COP 21 turns it on at runtime and nothing in
     rpt.conf records that, so app_rpt's own `rpt stats` is read: one
-    read-only CLI command per local node per PARROT_STATUS_TTL, memoized so
-    it doesn't scale with kiosk tabs. Returns None when it couldn't be read
-    (AMI down), which callers treat as "nothing to warn about"."""
+    read-only CLI command per local node per PARROT_STATUS_TTL. Returns None
+    when it couldn't be read (AMI down), which callers treat as "nothing to
+    warn about".
+
+    _ttl_cached alone computes outside its lock, so every board request
+    that lands while the memo is expired would send its own `rpt stats`
+    and queue behind node controls on the AMI lock. This lock makes them
+    share one refresh: the first caller reads, the rest wait for it and
+    get the fresh memo."""
+    with _parrot_refresh_lock:
+        return _get_parrot_nodes_cached()
+
+
+@_ttl_cached(PARROT_STATUS_TTL)
+def _get_parrot_nodes_cached():
     if not _ami_connected:
         return None
     content = read_conf_file(RPT_CONF_PATH)
@@ -21432,6 +21446,9 @@ def api_dtmf_cop():
         return jsonify(result)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+
+get_parrot_nodes.cache_clear = _get_parrot_nodes_cached.cache_clear
 
 
 @app.route("/api/parrot-status")

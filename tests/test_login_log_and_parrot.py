@@ -183,3 +183,36 @@ class TestParrot:
 
     def test_cop_22_is_admin_safe(self):
         assert 22 in app._DTMF_COP_ADMIN_SAFE
+
+
+class TestParrotSharedRefresh:
+    def test_simultaneous_requests_share_one_read(self, monkeypatch):
+        import threading, time as _t
+        monkeypatch.setattr(app, "_ami_connected", True)
+        monkeypatch.setattr(app, "read_conf_file", lambda p: "x")
+        monkeypatch.setattr(app, "get_node_numbers", lambda c: ["643930", "1999"])
+        cmds = []
+
+        class _SlowAMI:
+            def command(self, cmd, log_level="INFO"):
+                cmds.append(cmd)
+                _t.sleep(0.2)
+                return TestParrot.STATS_ON
+        monkeypatch.setattr(app, "ami_send_command", lambda fn: fn(_SlowAMI()))
+        results = []
+        threads = [threading.Thread(target=lambda: results.append(app.get_parrot_nodes()))
+                   for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert len(cmds) == 2                     # one rpt stats per node, total
+        assert results == [["643930", "1999"]] * 6
+
+
+class TestAccessiblePage:
+    def test_accessible_page_has_the_parrot_warning(self, client, create_user):
+        create_user("owner1", role="owner")
+        html = client.get("/accessible").get_data(as_text=True)
+        assert 'id="parrot-banner"' in html
+        assert "data.parrot_nodes" in html
