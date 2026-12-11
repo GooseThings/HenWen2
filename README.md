@@ -20,7 +20,7 @@ itself, and keys up with push-to-talk. Accounts without a callsign keep the
 ## Highlights
 
 - **Node management:** connect/disconnect/monitor, Smart Connector schedules, DTMF macros and schedules, node access lists
-- **Audio:** Listen and push-to-talk over one call per user, recording, Broadcastify/YouTube relay, scheduled and TTS announcements, NWS alerts
+- **Audio:** Listen and push-to-talk over one call per user (listen-only accounts and optional guest listeners can't transmit), recording, Broadcastify/YouTube relay, scheduled and TTS announcements, NWS alerts
 - **Status Board:** full-screen kiosk with a live map, no login needed to view
 - **Accounts:** Owner/Superuser/Admin/Kiosk roles, 2FA, per-user SIP credentials
 
@@ -52,7 +52,9 @@ checkout.
 ## Status and roadmap
 
 Phases 0-3 are done: per-user SIP accounts, one call for Listen and
-push-to-talk, and listeners shown by callsign with a keyed light. Next is
+push-to-talk, and listeners shown by callsign with a keyed light.
+Listen-only accounts are now enforced inside the call, and the owner can let
+visitors listen without logging in. Next is
 telling listeners apart from nodes by their live call, then recording and the
 stream relay on the new audio path. HenWen also runs alongside AllStarLink's
 ASL Web UI and leaves node configuration to it: Manager's rpt.conf editor,
