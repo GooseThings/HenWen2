@@ -6350,7 +6350,13 @@ function _kioskLoginComplete(d) {
      this account's own, so it gets its own link (and PTT if allowed). */
   if (typeof _sipIsGuest === 'function' && _sipIsGuest() && (_sip.session || _sip.active)) {
     _stopListen();
-    setTimeout(function() { _startListen(true); }, 300);
+    var who = d.username;
+    /* Cancelled by _stopListen() (and so by logout), and re-checked here, so
+       a logout inside the gap can't restart audio nobody asked for. */
+    _guestUpgradeTimer = setTimeout(function() {
+      _guestUpgradeTimer = null;
+      if (window._kioskUsername === who && !_listenActive) _startListen(true);
+    }, 300);
   }
   /* session.clear() on the server invalidated the CSRF token from the meta tag;
      refresh _csrfToken so subsequent apiFetch calls don't get 400s. */
@@ -6443,6 +6449,7 @@ async function kioskLogout() {
   window._kioskUsername = '';
   window._kioskListenOnly = false;
   window._audioSessionNoTx = false;
+  if (_guestUpgradeTimer) { clearTimeout(_guestUpgradeTimer); _guestUpgradeTimer = null; }
   updateKioskUserBar(null, null);
   if (_tx.armed) disarmTx();
   _txUpdateBtn();
@@ -9579,7 +9586,10 @@ function _muteUpdateBtn(listenActive) {
   if (was !== show) dashFitNodeCard();
 }
 
+var _guestUpgradeTimer = null;   /* see _kioskLoginComplete() */
+
 function _stopListen() {
+  if (_guestUpgradeTimer) { clearTimeout(_guestUpgradeTimer); _guestUpgradeTimer = null; }
   var wasSip = _sipTeardown();   /* no-op when the 1.x path was in use */
   if (_listenStartTimer) { clearTimeout(_listenStartTimer);  _listenStartTimer = null; }
   if (_listenRenewTimer) { clearTimeout(_listenRenewTimer);  _listenRenewTimer = null; }
