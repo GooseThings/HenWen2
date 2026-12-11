@@ -278,3 +278,37 @@ class TestInviteCarriesListenOnly:
             "SELECT listen_only FROM users WHERE username='listener3'"
         ).fetchone()
         assert row["listen_only"] == 1
+
+
+class TestListenOnlyFollowsStoredRole:
+    """The cookie keeps the role it was issued with; an account demoted to
+    a listen-only user while logged in must lose TX at once."""
+
+    def _demoted(self, client, create_user, fresh_db):
+        create_user("owner1", role="owner")
+        create_user("sam", password="sams-password-123", role="superuser")
+        fresh_db.execute("UPDATE users SET listen_only=1 WHERE username='sam'")
+        fresh_db.commit()
+        _login(client, "sam", "sams-password-123")
+        fresh_db.execute("UPDATE users SET role='user' WHERE username='sam'")
+        fresh_db.commit()
+
+    def test_tx_probe_refused_after_demotion(self, client, create_user, fresh_db, monkeypatch, tmp_path):
+        self._demoted(client, create_user, fresh_db)
+        secret_path = tmp_path / "henwen-tx.secret"
+        secret_path.write_text("s3kret\n")
+        monkeypatch.setattr(app, "TX_SECRET_PATH", str(secret_path))
+        assert client.get("/api/tx/config?probe=1").status_code == 404
+        assert client.get("/api/tx/config").status_code == 404
+
+    def test_api_session_reports_effective_flag(self, client, create_user, fresh_db):
+        self._demoted(client, create_user, fresh_db)
+        assert client.get("/api/session").get_json()["listen_only"] is True
+
+    def test_stored_flag_on_a_non_user_role_is_not_listen_only(self, client, create_user, fresh_db):
+        create_user("owner1", role="owner")
+        create_user("adm", password="admins-password-1", role="admin")
+        fresh_db.execute("UPDATE users SET listen_only=1 WHERE username='adm'")
+        fresh_db.commit()
+        _login(client, "adm", "admins-password-1")
+        assert client.get("/api/session").get_json()["listen_only"] is False

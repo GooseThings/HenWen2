@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Fixed: no TX controls for listeners who can't transmit.** A guest, or a
+  listen-only account, never sees Arm TX or the PTT bar, and the Space bar
+  does nothing on their call. An account demoted to listen-only while logged
+  in now loses Arm TX and the shared transmit login at once; before, its
+  old role from the login stayed in effect until it logged out.
 - **Added: guest listening** (#60). The owner can let visitors who are not
   logged in press Listen (Manager > TX Diagnostics > Guest Listening, off by
   default). Each guest is a listen-only call into the node, capped at a

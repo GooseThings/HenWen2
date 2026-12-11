@@ -2346,7 +2346,7 @@ def api_login():
         # a full page reload.
         return jsonify({"ok": True, "role": user["role"], "username": user["username"],
                         "restrict_disconnect": bool(user["restrict_disconnect"]),
-                        "listen_only": bool(user["listen_only"]),
+                        "listen_only": bool(user["listen_only"]) and user["role"] == "user",
                         "csrf_token": generate_csrf()})
     if status == 'mfa_required':
         _start_mfa_pending(user)
@@ -2603,14 +2603,15 @@ def accept_invite():
 def api_session():
     """Public endpoint — returns current session state for the kiosk page."""
     if session.get("logged_in"):
-        row = get_db().execute("SELECT restrict_disconnect, listen_only FROM users WHERE id=?",
+        row = get_db().execute("SELECT role, restrict_disconnect, listen_only FROM users WHERE id=?",
                                (session.get("user_id"),)).fetchone()
         return jsonify({
             "logged_in": True,
             "username":  session.get("username", ""),
             "role":      session.get("role", ""),
             "restrict_disconnect": bool(row["restrict_disconnect"]) if row else False,
-            "listen_only": bool(row["listen_only"]) if row else False,
+            # Effective: listen-only only applies to the stored role 'user'.
+            "listen_only": bool(row and row["listen_only"] and row["role"] == "user"),
         })
     return jsonify({"logged_in": False})
 
@@ -9584,9 +9585,11 @@ def api_tx_config():
     # which hides the TX button for locked-out roles.
     if session.get('role') != 'owner' and is_any_node_locked():
         return jsonify({"error": "Locked by the node owner", "locked": True}), 423
-    urow = get_db().execute("SELECT listen_only, callsign, sip_secret FROM users WHERE id=?",
+    urow = get_db().execute("SELECT role, listen_only, callsign, sip_secret FROM users WHERE id=?",
                             (session.get('user_id'),)).fetchone()
-    if session.get('role') == 'user' and urow and urow["listen_only"]:
+    # The stored role, not the session's: an account demoted to a
+    # listen-only user while logged in still has its old role in the cookie.
+    if urow and urow["role"] == "user" and urow["listen_only"]:
         return jsonify({"enabled": False}), 404
     # HenWen 2.0: an account with a provisioned SIP identity gets *its own*
     # credential (per-user endpoint, context and app_rpt link name); the
