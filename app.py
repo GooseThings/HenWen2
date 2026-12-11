@@ -16083,6 +16083,9 @@ def sip_provision_accounts(reason="", force_reload=False, db=None):
             if node is None:
                 result.update(ok=False, error="No local node found in rpt.conf; "
                                                 "nothing written")
+                # The client only sees "see the journal", so say it here.
+                log("WARN", f"[SIP] Provisioning skipped"
+                            f"{' (' + reason + ')' if reason else ''}: {result['error']}")
                 return result
             w = write_sip_user_files(rows, node)
             _sip_session_callsigns.cache_clear()
