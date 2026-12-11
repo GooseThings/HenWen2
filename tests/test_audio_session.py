@@ -33,6 +33,7 @@ def _wired(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "sip_include_status", lambda *a, **k: {"ready": True})
     monkeypatch.setattr(app, "_sip_reload_asterisk", lambda: (True, "ok"))
     monkeypatch.setattr(app, "_sip_hangup_endpoint_channels", lambda ep: 0)
+    monkeypatch.setattr(app, "_sip_loaded_rpt_mode", lambda ctx, node: "Pm")
 
 
 def _user(fresh_db, username, password, callsign=None, listen_only=0, role="user"):

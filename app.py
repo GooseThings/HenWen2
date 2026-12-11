@@ -7674,6 +7674,11 @@ def api_users_update(uid):
         ep = sip_identity(_cs_now)["endpoint"]
         if ep not in revoke_eps:
             revoke_eps.append(ep)
+        # Turning listen-only on by any route (the toggle, or a demotion to
+        # 'user' with the flag stored) rotates the secret, so a secret
+        # issued under P is never valid against a stale P context.
+        if _new_lo and not any(u.startswith("sip_secret=") for u in updates):
+            updates.append("sip_secret=?"); params.append(generate_sip_secret())
     if not updates:
         return jsonify({"ok": True, "note": "Nothing to update"})
     params.append(uid)
@@ -9367,6 +9372,45 @@ def _node_tot_sec(content, node):
     return tot_sec
 
 
+_sip_loaded_mode_lock  = threading.Lock()
+_sip_loaded_mode_cache = {}   # (context, node) -> (ts, mode)
+SIP_LOADED_MODE_TTL = 10
+
+
+def _sip_loaded_rpt_mode(context, node):
+    """The Rpt() mode Asterisk has *loaded* for `node` in `context` ('P',
+    'Pm', ...), read back with `dialplan show`, or None when it can't be
+    read. The generated file says what HenWen wants; this says what a call
+    would actually get, which differs whenever a reload failed. Cached for
+    SIP_LOADED_MODE_TTL per context (Listen presses and redials only);
+    provisioning clears it. A failed read is never cached."""
+    key, now = (str(context), str(node)), time.time()
+    with _sip_loaded_mode_lock:
+        hit = _sip_loaded_mode_cache.get(key)
+        if hit and now - hit[0] < SIP_LOADED_MODE_TTL:
+            return hit[1]
+    try:
+        lines = ami_send_command(lambda ami: {'lines': ami.command(
+            f'dialplan show {node}@{context}', log_level='DEBUG')}).get('lines', [])
+    except Exception as e:
+        log("WARN", f"[SIP] Could not read loaded dialplan for {context}: {e}")
+        return None
+    m = re.search(r'Rpt\(' + re.escape(str(node)) + r',([A-Za-z]+),', "\n".join(lines))
+    mode = m.group(1) if m else None
+    if mode:
+        with _sip_loaded_mode_lock:
+            _sip_loaded_mode_cache[key] = (now, mode)
+    return mode
+
+
+def _sip_loaded_rpt_mode_clear():
+    with _sip_loaded_mode_lock:
+        _sip_loaded_mode_cache.clear()
+
+
+_sip_loaded_rpt_mode.cache_clear = _sip_loaded_rpt_mode_clear
+
+
 def _anon_audio_session(node):
     """/api/audio/session for a visitor who is not logged in (issue #60):
     the shared guest credential when the owner has turned guest listening on
@@ -9374,6 +9418,9 @@ def _anon_audio_session(node):
     shows its login dialog."""
     a = _anon_listener_for_render()
     if not a or not sip_include_status().get("ready") or not os.path.exists(SIP_USERS_CONF):
+        return jsonify({"error": "Authentication required"}), 401
+    if _sip_loaded_rpt_mode(ANON_LISTEN_ENDPOINT, node) != RPT_MODE_LISTEN:
+        # Not loaded (reload failed, or still pending): no guest credential.
         return jsonify({"error": "Authentication required"}), 401
     body = {"node": node, "legacy_path": None, "sip": None, "identity": "anonymous",
             "can_tx": False, "listen_only": True}
@@ -9452,6 +9499,15 @@ def api_audio_session():
         body["reason"] = "locked"
     else:
         ident = _sip_user_identity(urow)
+        if ident and listen_only and \
+                _sip_loaded_rpt_mode(ident["context"], node) != RPT_MODE_LISTEN:
+            # Fail closed: a listen-only credential is only safe once
+            # Asterisk has actually loaded this account's Pm context. Until
+            # then (a reload failed, AMI is down) it falls back to the 1.x
+            # stream, as it did before listen-only was enforced in the call.
+            log("WARN", f"[AUDIO] Listen-only {ident['callsign']}: Asterisk has not loaded "
+                        f"its Pm context; withholding the SIP credential")
+            ident = None
         if ident:
             content = read_conf_file(RPT_CONF_PATH)
             body.update({
@@ -16415,6 +16471,7 @@ def sip_provision_accounts(reason="", force_reload=False, db=None):
             _sip_session_callsigns.cache_clear()
             _sip_listen_only_callsigns.cache_clear()
             _anon_listen_link_cached.cache_clear()
+            _sip_loaded_rpt_mode.cache_clear()
             result["pjsip_changed"]    = w["pjsip_changed"]
             result["dialplan_changed"] = w["dialplan_changed"]
             inc = sip_include_status()

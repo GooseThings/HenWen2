@@ -10,6 +10,8 @@ import pytest
 
 import app
 
+_REAL_LOADED = app._sip_loaded_rpt_mode   # the autouse fixture stubs it
+
 
 def _login(client, username, password="password12345"):
     r = client.post("/login", data={"username": username, "password": password})
@@ -38,6 +40,8 @@ def _world(tmp_path, monkeypatch):
                         lambda ep: calls["hangup"].append(ep) or 0)
     monkeypatch.setattr(app, "sip_include_status", lambda *a, **k: {"ready": True})
     monkeypatch.setattr(app, "lookup_node", lambda n: {"callsign": "WE8CHZ"})
+    # What Asterisk has loaded: Pm by default; tests for the stale case override.
+    monkeypatch.setattr(app, "_sip_loaded_rpt_mode", lambda ctx, node: "Pm")
     app._anon_listen_link_cached.cache_clear()
     app._sip_listen_only_callsigns.cache_clear()
     with app._sip_kicked_lock:
@@ -176,6 +180,27 @@ class TestSessionRoute:
         monkeypatch.setattr(app, "sip_include_status", lambda *a, **k: {"ready": False})
         assert client.get("/api/audio/session").status_code == 401
 
+    @pytest.mark.parametrize("loaded", ["P", None])
+    def test_listen_only_withheld_until_Pm_is_loaded(self, client, create_user, fresh_db,
+                                                     monkeypatch, loaded):
+        """A failed reload leaves Asterisk on the old P context: no
+        credential then, fail closed to the stream."""
+        monkeypatch.setattr(app, "_sip_loaded_rpt_mode", lambda ctx, node: loaded)
+        create_user("owner1", role="owner")
+        _user(fresh_db, "lo", "listeners-password1", callsign="K8DIY", listen_only=1)
+        _login(client, "lo", "listeners-password1")
+        b = client.get("/api/audio/session").get_json()
+        assert b["sip"] is None and b["reason"] == "listen_only"
+        assert "AbCdEf" not in client.get("/api/audio/session").get_data(as_text=True)
+
+    @pytest.mark.parametrize("loaded", ["P", None])
+    def test_anonymous_401_until_guest_context_loaded(self, client, create_user, fresh_db,
+                                                      monkeypatch, loaded):
+        create_user("owner1", role="owner")
+        self._enable(fresh_db)
+        monkeypatch.setattr(app, "_sip_loaded_rpt_mode", lambda ctx, node: loaded)
+        assert client.get("/api/audio/session").status_code == 401
+
     def test_anonymous_held_after_kick(self, client, create_user, fresh_db):
         create_user("owner1", role="owner")
         self._enable(fresh_db)
@@ -212,6 +237,16 @@ class TestUpdateFlipsMode:
         assert owner.put(f"/api/users/{uid}", json={"role": "user", "listen_only": True}).status_code == 200
         assert "Rpt(643930,Pm,N8GMZ)" in open(app.SIP_USERS_DIALPLAN).read()
         assert "henwen-u-n8gmz" in _world["hangup"]
+
+    def test_demotion_with_stored_flag_rotates_secret(self, owner, fresh_db, _world):
+        uid = _user(fresh_db, "lo", "listeners-password1", callsign="K8DIY", listen_only=1,
+                    role="admin")
+        old = fresh_db.execute("SELECT sip_secret FROM users WHERE id=?", (uid,)).fetchone()[0]
+        assert owner.put(f"/api/users/{uid}", json={"role": "user"}).status_code == 200
+        row = fresh_db.execute("SELECT sip_secret FROM users WHERE id=?", (uid,)).fetchone()
+        assert row[0] != old
+        assert "Rpt(643930,Pm,K8DIY)" in open(app.SIP_USERS_DIALPLAN).read()
+        assert _world["hangup"] == ["henwen-u-k8diy"]
 
     def test_promotion_restores_P(self, owner, fresh_db, _world):
         uid = _user(fresh_db, "lo", "listeners-password1", callsign="K8DIY", listen_only=1)
@@ -326,3 +361,33 @@ class TestKeyedMonitor:
         ev = {"Event": "DTMFEnd", "Channel": "PJSIP/henwen-listener-0001", "Uniqueid": "1.3",
               "Exten": "643930", "Digit": "*", "Direction": "Received", "Context": "henwen-listener"}
         assert app._sip_keyed_handle_event(ev, now=1.0) is None
+
+
+class TestLoadedRptMode:
+    def _ami(self, monkeypatch, lines):
+        class Ami:
+            def command(self, cmd, log_level=None):
+                return lines
+        monkeypatch.setattr(app, "ami_send_command", lambda fn: fn(Ami()))
+        _REAL_LOADED.cache_clear()
+
+    def test_reads_mode_from_loaded_dialplan(self, monkeypatch):
+        self._ami(monkeypatch, ["[ Context 'henwen-u-k8diy' created by 'pbx_config' ]",
+                                "  '643930' =>        1. Answer()",
+                                "                     2. Rpt(643930,Pm,K8DIY)"])
+        assert _REAL_LOADED("henwen-u-k8diy", "643930") == "Pm"
+
+    def test_P_is_P(self, monkeypatch):
+        self._ami(monkeypatch, ["                     2. Rpt(643930,P,K8DIY)"])
+        assert _REAL_LOADED("henwen-u-k8diy", "643930") == "P"
+
+    def test_missing_context_is_none(self, monkeypatch):
+        self._ami(monkeypatch, ["There is no existence of '643930@henwen-u-k8diy' extension"])
+        assert _REAL_LOADED("henwen-u-k8diy", "643930") is None
+
+    def test_ami_error_is_none(self, monkeypatch):
+        def boom(fn):
+            raise RuntimeError("AMI down")
+        monkeypatch.setattr(app, "ami_send_command", boom)
+        _REAL_LOADED.cache_clear()
+        assert _REAL_LOADED("henwen-u-k8diy", "643930") is None
