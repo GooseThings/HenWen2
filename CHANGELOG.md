@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **Added: guest listening** (#60). The owner can let visitors who are not
+  logged in press Listen (Manager > TX Diagnostics > Guest Listening, off by
+  default). Each guest is a listen-only call into the node, capped at a
+  number of guests at once that the owner picks (default 5). Guests share one
+  link, shown in Connected Nodes as "<node> HenWen Guest" and to other nodes
+  as the node's callsign plus `-LISTENER`; an admin's X disconnects every
+  guest for a minute. Needs Per-user SIP Wiring and HTTPS.
+- **Changed: listen-only accounts get the direct call, and it cannot
+  transmit.** A listen-only account with a callsign used to get the 1.x
+  stream, because any SIP credential could key the node. Its call now runs
+  in app_rpt's monitor mode, which ignores the PTT digits, so the credential
+  cannot transmit from the kiosk or any other SIP client. It doesn't ask for
+  the microphone, and it keeps working during a node lockout. Switching an
+  account to or from listen-only ends its live call, and the kiosk
+  reconnects in the new mode.
 - **Added: a beep when a browser user lets go of PTT** (#43). AllStarLink
   plays no courtesy tone for a browser link, so nothing marked the end of a
   transmission. The kiosk now plays the "Hornet" courtesy tone (660, 500, 385 Hz,

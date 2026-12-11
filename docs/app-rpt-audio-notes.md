@@ -69,9 +69,26 @@ something a PJSIP channel emits), and dumb-duplex-without-vox at link setup
 
 **Never use `D`/`Dv` for a listener: it pins the link keyed.**
 
-HenWen 2.0 deliberately does *not* use `Pm` — every user connects as a
-native phone-style call — but it stays documented here as the enforced
-fallback for D1.
+HenWen 2.0 uses `P` for accounts that may transmit and **`Pm` for
+listen-only accounts and guest listeners** (issue #60). `phonemonitor` is
+read in exactly one place, that early return, so a `Pm` call is otherwise
+identical to `P`: same conference leg, same naming, same mix-minus-self.
+
+Two other ways a link's own traffic could reach app_rpt's command handling,
+both closed for a PJSIP caller:
+
+- **Link text.** A `D` text message runs digits through
+  `handle_link_data()` with `SOURCE_LNK` (link functions: `ilink`, `cop`),
+  and `phonemonitor` does not gate it. But res_pjsip_messaging queues an
+  in-dialog SIP MESSAGE with `ast_msg_data_queue_frame()`, i.e. as
+  `AST_FRAME_TEXT_DATA`, `ast_read()` passes that through unconverted, and
+  app_rpt's link loop handles only `AST_FRAME_TEXT` (`app_rpt.c:5082`).
+- **`AST_CONTROL_RADIO_KEY`.** Never emitted by chan_pjsip.
+
+Duplicate link names: app_rpt kills an existing link with the same name
+only for all-digit names (`app_rpt.c:7585`), and `myrpt->links` is an
+unsorted ao2 list with no duplicate rejection, so many guests can share one
+letter-led name.
 
 ## Telemetry parity — the constraint that decides the architecture
 

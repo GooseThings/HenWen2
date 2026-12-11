@@ -33,6 +33,7 @@ def _wired(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "sip_include_status", lambda *a, **k: {"ready": True})
     monkeypatch.setattr(app, "_sip_reload_asterisk", lambda: (True, "ok"))
     monkeypatch.setattr(app, "_sip_hangup_endpoint_channels", lambda ep: 0)
+    monkeypatch.setattr(app, "_sip_loaded_rpt_mode", lambda ctx, node: "Pm")
 
 
 def _user(fresh_db, username, password, callsign=None, listen_only=0, role="user"):
@@ -76,15 +77,22 @@ class TestAudioSession:
         assert b["reason"] == "no_identity"
         assert b["legacy_path"] in app.RX_AUDIO_PATHS
 
-    def test_listen_only_never_gets_a_credential(self, client, create_user, fresh_db):
-        """D1-a: an issued credential can key. Listen-only stays on the
-        stream until Phase 5 enforces it inside the call."""
+    def test_listen_only_gets_a_call_that_cannot_transmit(self, client, create_user, fresh_db):
+        """Its context is Rpt(...,Pm,...), which app_rpt enforces per call
+        (see tests/test_listen_only_and_guest.py for the rendering)."""
         create_user("owner1", role="owner")
         _user(fresh_db, "lo", "listeners-password1", callsign="N0CALL", listen_only=1)
         _login(client, "lo", "listeners-password1")
         b = client.get("/api/audio/session").get_json()
-        assert b["sip"] is None and b["can_tx"] is False and b["reason"] == "listen_only"
-        assert "AbCdEf" not in client.get("/api/audio/session").get_data(as_text=True)
+        assert b["sip"]["username"] == "henwen-u-n0call"
+        assert b["can_tx"] is False and b["listen_only"] is True
+
+    def test_listen_only_without_callsign_stays_on_stream(self, client, create_user, fresh_db):
+        create_user("owner1", role="owner")
+        _user(fresh_db, "lo", "listeners-password1", listen_only=1)
+        _login(client, "lo", "listeners-password1")
+        b = client.get("/api/audio/session").get_json()
+        assert b["sip"] is None and b["reason"] == "listen_only"
 
     def test_unwired_includes_mean_legacy(self, client, create_user, fresh_db, monkeypatch):
         monkeypatch.setattr(app, "sip_include_status", lambda *a, **k: {"ready": False})

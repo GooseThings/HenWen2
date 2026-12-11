@@ -2140,6 +2140,27 @@ sudo bash /opt/HenWen2/setup/browser-tx/setup-https.sh --http-only              
       </div>
     </div>
 
+    <div class="card" id="anon-listen-card" style="display:none">
+      <div class="card-header"><h2>Guest Listening</h2></div>
+      <div class="card-body">
+        <p style="margin-bottom:10px;color:var(--text2);font-size:0.9rem">
+          Lets visitors who are not logged in press Listen on the Status Board. Each guest is a
+          listen-only call into the node: it cannot transmit, from the kiosk or any other SIP client.
+          Guests share one link, shown in Connected Nodes as the node's callsign plus
+          <span class="mono">-LISTENER</span>; its X disconnects every guest. Guests also show
+          up in the node's link list sent to linked nodes and stats.allstarlink.org.
+          Needs Per-user SIP Wiring (above) and HTTPS.
+        </p>
+        <div style="display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+          <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="anon-listen-enabled"> Allow guest listening</label>
+          <label style="display:flex;gap:6px;align-items:center">At most
+            <input type="number" id="anon-listen-max" min="1" max="50" style="width:70px"> guests at once</label>
+        </div>
+        <p id="anon-listen-status" style="margin-bottom:12px;color:var(--text2)">Checking&hellip;</p>
+        <div class="btn-row"><button class="btn btn-sm btn-primary" onclick="saveAnonListen()">Save</button></div>
+      </div>
+    </div>
+
   </section>
 
   <!-- RX Diagnostics -->
@@ -3722,7 +3743,7 @@ function showPage(id) {
   else if (id === 'kiosk-settings')   ksLoad();
   else if (id === 'ami-diag')         loadSysInfo();
   else if (id === 'settings')       { loadSecretKeyStatus(); loadPortsStatus(); syncThemePicker(); mfaLoadStatus(); }
-  else if (id === 'tx-diag')         { if (window._henwenRole === 'owner') { loadTxApplyStatus(); loadSipUsersStatus(); } }
+  else if (id === 'tx-diag')         { if (window._henwenRole === 'owner') { loadTxApplyStatus(); loadSipUsersStatus(); loadAnonListen(); } }
   else if (id === 'rx-diag')         { if (window._henwenRole === 'owner') { loadAudioSocketTapStatus(); loadRxAudioPathStatus(); } }
   else if (id === 'stress-test')     { if (window._henwenRole === 'owner') { populateStressTestNodeSelect(); stressTestLoadStatus(); } }
   else if (id === 'asl-update')     { if (window._henwenRole === 'owner') { aslUpdateLoad(); } }
@@ -7032,6 +7053,8 @@ async function applyRoleNav() {
   if (txApplyCard) txApplyCard.style.display = isOwnerRole ? '' : 'none';
   var sipUsersCard = document.getElementById('sip-users-card');
   if (sipUsersCard) sipUsersCard.style.display = isOwnerRole ? '' : 'none';
+  var anonListenCard = document.getElementById('anon-listen-card');
+  if (anonListenCard) anonListenCard.style.display = isOwnerRole ? '' : 'none';
   /* RX Audio Path (low-latency Listen) is owner-only too — matches the
      backend's explicit role==='owner' check on /api/rx-audio/config and
      /api/ws-audio/apply. */
@@ -7413,6 +7436,40 @@ async function applySipUsers() {
     log('Per-user SIP apply failed: ' + err, 'ERROR');
   }
   loadSipUsersStatus();
+}
+
+/* ── Guest listening (issue #60) ─────────────────────────────────────────── */
+function _anonListenShow(d) {
+  var statusEl = document.getElementById('anon-listen-status');
+  document.getElementById('anon-listen-enabled').checked = !!d.enabled;
+  document.getElementById('anon-listen-max').value = d.max;
+  if (!statusEl) return;
+  if (!d.sip_ready && d.sip_ready !== undefined) {
+    statusEl.innerHTML = '<span style="color:var(--warn,#e0a030)">Per-user SIP Wiring is not applied, so guests cannot connect yet.</span>';
+  } else if (d.enabled) {
+    statusEl.innerHTML = '<span style="color:var(--green,#3fb950)">On.</span> Guests link as <span class="mono">'
+      + esc(d.link_name) + '</span>, at most ' + esc(String(d.max)) + ' at once.';
+  } else {
+    statusEl.textContent = 'Off. Listen asks visitors to log in.';
+  }
+}
+
+async function loadAnonListen() {
+  var r = await api('/api/anon-listen');
+  var statusEl = document.getElementById('anon-listen-status');
+  if (!r.ok) { if (statusEl) statusEl.textContent = (r.data && r.data.error) || 'Could not load.'; return; }
+  _anonListenShow(r.data);
+}
+
+async function saveAnonListen() {
+  var enabled = document.getElementById('anon-listen-enabled').checked;
+  var max = parseInt(document.getElementById('anon-listen-max').value, 10);
+  var r = await api('/api/anon-listen', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                          body: JSON.stringify({enabled: enabled, max: max})});
+  if (!r.ok) { alert((r.data && r.data.error) || 'Could not save guest listening.'); return; }
+  log('Guest listening ' + (enabled ? 'enabled' : 'disabled'), 'OK');
+  if (r.data.warning) log('Guest listening: ' + r.data.warning, 'ERROR');
+  loadAnonListen();
 }
 
 /* ── RX Audio Path (low-latency Listen) ──────────────────────────────────── */

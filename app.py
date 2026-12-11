@@ -1811,6 +1811,10 @@ def check_auth():
                         'api_favorites', 'api_favorites_status',
                         'api_kiosk_settings_get', 'api_kiosk_logo_file',
                         'api_nets_list',
+                        # Answers anonymous visitors itself: a guest
+                        # credential when the owner has turned on guest
+                        # listening (issue #60), 401 otherwise.
+                        'api_audio_session',
                         'forgot_password', 'reset_password_page', 'accept_invite',
                         'login_2fa', 'api_login_2fa',
                         # Internal, process-to-process only (audio_ws_relay.py ->
@@ -1840,7 +1844,7 @@ def check_auth():
                       'api_nets_create', 'api_nets_update', 'api_nets_delete',
                       'api_echolink_search', 'api_asl_search',
                       'api_status_reset_idle',
-                      'api_tx_config', 'api_audio_session', 'api_recording_permission',
+                      'api_tx_config', 'api_recording_permission',
                       'api_recording_start', 'api_recordings_list', 'api_recording_download',
                       'api_recordings_rename', 'api_recordings_delete',
                       'api_chat_messages_get', 'api_chat_messages_post',
@@ -7657,6 +7661,24 @@ def api_users_update(uid):
         if caller_role != "owner":
             return jsonify({"error": "Only the owner can grant recording access"}), 403
         updates.append("can_record=?"); params.append(int(bool(data["can_record"])))
+    # A change in the *effective* listen-only flag (it only applies to role
+    # 'user') switches the account's context between Rpt P and Pm. The
+    # dialplan only applies to new calls, so a live call is ended too; the
+    # kiosk redials into the new mode.
+    _old_lo = bool(user["listen_only"]) and user["role"] == "user"
+    _new_lo = (bool(data["listen_only"]) if "listen_only" in data
+               else bool(user["listen_only"])) and new_role == "user"
+    _cs_now = (new_callsign if new_callsign else None) if new_callsign is not None else old_callsign
+    if _old_lo != _new_lo and _cs_now:
+        sip_changed = True
+        ep = sip_identity(_cs_now)["endpoint"]
+        if ep not in revoke_eps:
+            revoke_eps.append(ep)
+        # Turning listen-only on by any route (the toggle, or a demotion to
+        # 'user' with the flag stored) rotates the secret, so a secret
+        # issued under P is never valid against a stale P context.
+        if _new_lo and not any(u.startswith("sip_secret=") for u in updates):
+            updates.append("sip_secret=?"); params.append(generate_sip_secret())
     if not updates:
         return jsonify({"ok": True, "note": "Nothing to update"})
     params.append(uid)
@@ -8709,7 +8731,8 @@ def api_status_board():
                 "idle_elapsed":   idle_elapsed,
                 "idle_remaining": idle_remaining,
                 "permanent":      is_permanent,
-                "session_label":  f"{node_str_local} HenWen User" if is_session else "",
+                "session_label":  ((f"{node_str_local} HenWen Guest" if _anon_listen_link(cn)
+                                    else f"{node_str_local} HenWen User") if is_session else ""),
                 "no_timeout":     no_timeout,
                 "connector_managed": (node_str_local, cn) in connector_managed_pairs,
                 # Whether *this* logged-in caller is the one who made this
@@ -9034,6 +9057,8 @@ def api_status_disconnect():
         return jsonify({"error": "Invalid local_node"}), 400
     if not re.match(r'^\d{4,7}$', remote_node):
         # Not a node: a HenWen listener's link is named by its callsign.
+        if _anon_listen_link(remote_node):
+            return _disconnect_anon_listeners(local_node)
         if _CALLSIGN_RE.match(remote_node.upper()) and _sip_session_link(remote_node):
             return _disconnect_sip_listener(local_node, remote_node.upper())
         return jsonify({"error": "Invalid remote_node"}), 400
@@ -9113,6 +9138,28 @@ def _disconnect_sip_listener(local_node, callsign):
         return jsonify({"error": f"Disconnect of {callsign} incomplete; see the HenWen log.",
                         "hung_up": r["hung"], "found": r["found"]}), 502
     log("INFO", f"[SIP] Listener {callsign} disconnected from {local_node} by {by}")
+    return jsonify({"ok": True, "hung_up": r["hung"]})
+
+
+ANON_KICK_KEY = "*guest*"    # _sip_kicked key for the shared guest endpoint
+
+
+def _disconnect_anon_listeners(local_node):
+    """The X on the guest-listener row. Every guest shares one endpoint, so
+    this hangs up all of them and holds guest credentials for
+    SIP_KICK_HOLD_SEC, which stops their automatic redial. Same roles as
+    _disconnect_sip_listener()."""
+    if session.get('role', '') not in ('admin', 'superuser', 'owner'):
+        return jsonify({"error": "Only an admin or the owner can disconnect a HenWen listener."}), 403
+    by = session.get('username', '?')
+    _sip_kick_hold(ANON_KICK_KEY, by)
+    r = _sip_hangup_endpoint_channels_detail(ANON_LISTEN_ENDPOINT)
+    if r["error"]:
+        log("WARN", f"[SIP] Disconnect of guest listeners by {by} incomplete "
+                    f"({r['hung']}/{r['found']} hung up): {r['error']}")
+        return jsonify({"error": "Disconnect of guest listeners incomplete; see the HenWen log.",
+                        "hung_up": r["hung"], "found": r["found"]}), 502
+    log("INFO", f"[SIP] {r['hung']} guest listener(s) disconnected from {local_node} by {by}")
     return jsonify({"ok": True, "hung_up": r["hung"]})
 
 
@@ -9325,7 +9372,94 @@ def _node_tot_sec(content, node):
     return tot_sec
 
 
+_sip_loaded_mode_lock  = threading.Lock()
+_sip_loaded_mode_cache = {}   # (context, node) -> (ts, mode)
+SIP_LOADED_MODE_TTL = 10
+
+
+def _sip_loaded_rpt_mode(context, node):
+    """The Rpt() mode Asterisk has *loaded* for `node` in `context` ('P',
+    'Pm', ...), read back with `dialplan show`, or None when it can't be
+    read. The generated file says what HenWen wants; this says what a call
+    would actually get, which differs whenever a reload failed. Cached for
+    SIP_LOADED_MODE_TTL per context (Listen presses and redials only);
+    provisioning clears it. A failed read is never cached."""
+    key, now = (str(context), str(node)), time.time()
+    with _sip_loaded_mode_lock:
+        hit = _sip_loaded_mode_cache.get(key)
+        if hit and now - hit[0] < SIP_LOADED_MODE_TTL:
+            return hit[1]
+    try:
+        lines = ami_send_command(lambda ami: {'lines': ami.command(
+            f'dialplan show {node}@{context}', log_level='DEBUG')}).get('lines', [])
+    except Exception as e:
+        log("WARN", f"[SIP] Could not read loaded dialplan for {context}: {e}")
+        return None
+    m = re.search(r'Rpt\(' + re.escape(str(node)) + r',([A-Za-z]+),', "\n".join(lines))
+    mode = m.group(1) if m else None
+    if mode:
+        with _sip_loaded_mode_lock:
+            _sip_loaded_mode_cache[key] = (now, mode)
+    return mode
+
+
+def _sip_loaded_rpt_mode_clear():
+    with _sip_loaded_mode_lock:
+        _sip_loaded_mode_cache.clear()
+
+
+_sip_loaded_rpt_mode.cache_clear = _sip_loaded_rpt_mode_clear
+
+
+_sip_heal_last = [0.0]
+SIP_HEAL_MIN_INTERVAL = 60
+
+
+def _sip_heal_stale_dialplan():
+    """Asterisk's loaded dialplan disagrees with what HenWen rendered (a
+    reload failed earlier and the files have not changed since, so nothing
+    would retry it). Force one re-provision, at most once a minute."""
+    now = time.time()
+    if now - _sip_heal_last[0] < SIP_HEAL_MIN_INTERVAL:
+        return None
+    _sip_heal_last[0] = now
+    return sip_provision_accounts("loaded dialplan stale", force_reload=True)
+
+
+def _anon_audio_session(node):
+    """/api/audio/session for a visitor who is not logged in (issue #60):
+    the shared guest credential when the owner has turned guest listening on
+    and Asterisk can read it, else the same 401 as before, so the kiosk
+    shows its login dialog."""
+    a = _anon_listener_for_render()
+    if not a or not sip_include_status().get("ready") or not os.path.exists(SIP_USERS_CONF):
+        return jsonify({"error": "Authentication required"}), 401
+    if _sip_loaded_rpt_mode(ANON_LISTEN_ENDPOINT, node) != RPT_MODE_LISTEN:
+        # Not loaded (reload failed, or still pending): no guest credential.
+        return jsonify({"error": "Authentication required"}), 401
+    body = {"node": node, "legacy_path": None, "sip": None, "identity": "anonymous",
+            "can_tx": False, "listen_only": True}
+    kick = _sip_kick_remaining(ANON_KICK_KEY)
+    if kick:
+        body.update(reason="kicked", kicked=True, retry_after=kick, by_self=False)
+    else:
+        body["sip"] = {
+            "username":  ANON_LISTEN_ENDPOINT,
+            "auth_user": ANON_LISTEN_ENDPOINT,
+            "password":  a["secret"],
+            "callsign":  "",
+            "link_name": a["link_name"],
+            "ws_path":   TX_WS_PATH,
+            "dial":      node,
+            "tot_sec":   0,
+        }
+    resp = jsonify(body)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
 @app.route("/api/audio/session")
+@limiter.limit("30 per minute", exempt_when=lambda: bool(session.get('logged_in')))
 def api_audio_session():
     """HenWen 2.0 (Phase 3): what this session should use for node audio.
 
@@ -9337,24 +9471,34 @@ def api_audio_session():
     at all. `sip` is null for everyone else, and the kiosk uses the 1.x
     streaming path (`legacy_path` says which flavor) exactly as before:
     accounts without a callsign, every account until setup/sip-users/apply.sh has
-    run, listen-only accounts (under decision D1-a any issued credential
-    can key, so they are never handed one -- wiring listen_only into the
-    call itself is Phase 5), and any non-owner while a node lockout is on.
+    run, and any transmitting non-owner while a node lockout is on.
+
+    A listen-only account gets its own credential with can_tx false: its
+    context runs Rpt(<node>,Pm,...), which app_rpt enforces per call (see
+    RPT_MODE_LISTEN), so the credential cannot key from any SIP client. It
+    keeps working during a lockout, since it cannot change the node. A
+    visitor who is not logged in gets the guest credential when the owner
+    has enabled guest listening (_anon_audio_session()).
 
     The shared `henwen-tx` credential is deliberately NOT offered here: it
     belongs to the 1.x Arm-TX flow (/api/tx/config), which stays exactly as
     it was for accounts the new path does not apply to."""
-    if not session.get('logged_in'):
-        return jsonify({"error": "Authentication required"}), 401
     node = _sip_local_node()
+    if not session.get('logged_in'):
+        if not node:
+            return jsonify({"error": "Authentication required"}), 401
+        return _anon_audio_session(node)
     if not node:
         return jsonify({"error": "No local node configured"}), 500
     rx_path = (_get_rx_audio_config() or RX_AUDIO_CONFIG_DEFAULTS)['path']
     body = {"node": node, "legacy_path": rx_path, "sip": None, "identity": None,
             "can_tx": False}
-    urow = get_db().execute("SELECT listen_only, callsign, sip_secret FROM users WHERE id=?",
+    urow = get_db().execute("SELECT role, listen_only, callsign, sip_secret FROM users WHERE id=?",
                             (session.get('user_id'),)).fetchone()
-    listen_only = bool(session.get('role') == 'user' and urow and urow["listen_only"])
+    # The stored role, not the cookie's: an account demoted while logged in
+    # still carries its old role in the session, and listen-only must follow
+    # the same rule the renderer uses (_sip_identity_rows()).
+    listen_only = bool(urow and urow["role"] == "user" and urow["listen_only"])
     locked = session.get('role') != 'owner' and is_any_node_locked()
     kick = _sip_kick_remaining(urow["callsign"] if urow else None)
     by_self = bool(kick) and _sip_kicked_by(urow["callsign"]).lower() == \
@@ -9369,17 +9513,26 @@ def api_audio_session():
         # An admin just hung this listener up; tell the kiosk to stop rather
         # than fall back to the 1.x stream or redial.
         body.update(reason="kicked", kicked=True, retry_after=kick, by_self=by_self)
-    elif listen_only:
-        body["reason"] = "listen_only"
-    elif locked:
+    elif locked and not listen_only:
         body["reason"] = "locked"
     else:
         ident = _sip_user_identity(urow)
+        if ident and listen_only and \
+                _sip_loaded_rpt_mode(ident["context"], node) != RPT_MODE_LISTEN:
+            # Fail closed: a listen-only credential is only safe once
+            # Asterisk has actually loaded this account's Pm context. Until
+            # then (a reload failed, AMI is down) it falls back to the 1.x
+            # stream, as it did before listen-only was enforced in the call.
+            log("WARN", f"[AUDIO] Listen-only {ident['callsign']}: Asterisk has not loaded "
+                        f"its Pm context; withholding the SIP credential")
+            _sip_heal_stale_dialplan()
+            ident = None
         if ident:
             content = read_conf_file(RPT_CONF_PATH)
             body.update({
-                "identity": "user",
-                "can_tx":   True,
+                "identity":    "user",
+                "can_tx":      not listen_only,
+                "listen_only": listen_only,
                 "sip": {
                     "username":  ident["endpoint"],
                     "auth_user": ident["callsign"],
@@ -9392,9 +9545,10 @@ def api_audio_session():
                 },
             })
             log("INFO", f"[AUDIO] One-call audio session for {session.get('username', '?')} "
-                        f"({ident['callsign']}, link {ident['link_name']}) on node {node}")
+                        f"({ident['callsign']}, link {ident['link_name']}"
+                        f"{', listen-only' if listen_only else ''}) on node {node}")
         else:
-            body["reason"] = "no_identity"
+            body["reason"] = "listen_only" if listen_only else "no_identity"
     resp = jsonify(body)
     resp.headers["Cache-Control"] = "no-store"   # may carry a live SIP credential
     return resp
@@ -9726,6 +9880,83 @@ def api_sip_users_status():
         "dialplan_conf":  SIP_USERS_DIALPLAN,
         "tx_applied":     os.path.exists(TX_SECRET_PATH),
     })
+
+
+@app.route("/api/anon-listen", methods=["GET"])
+def api_anon_listen_get():
+    """Guest listening settings (issue #60), owner only. Never returns the
+    secret."""
+    if session.get('role') != 'owner':
+        return jsonify({"error": "Owner access required"}), 403
+    a = anon_listen_settings()
+    inc = sip_include_status()
+    return jsonify({"enabled": a["enabled"], "max": a["max"], "link_name": a["link_name"],
+                    "max_limit": ANON_LISTEN_MAX_LIMIT,
+                    "sip_ready": bool(inc.get("ready"))})
+
+
+@app.route("/api/anon-listen", methods=["POST"])
+def api_anon_listen_set():
+    """Turn guest listening on or off and set its concurrent-call cap.
+
+    On: a fresh secret is generated if there is none, and the link name is
+    fixed from the node's callsign now, so a later astdb change cannot
+    silently rename it. Off: the secret is deleted (the next enable mints a
+    new one), the endpoint leaves the generated files, and every guest call
+    is hung up."""
+    if session.get('role') != 'owner':
+        return jsonify({"error": "Owner access required"}), 403
+    data = request.json or {}
+    cur = anon_listen_settings()
+    enabled = bool(data.get("enabled", cur["enabled"]))
+    try:
+        mx = int(data.get("max", cur["max"]))
+    except (TypeError, ValueError):
+        return jsonify({"error": "max must be a whole number"}), 400
+    if not 1 <= mx <= ANON_LISTEN_MAX_LIMIT:
+        return jsonify({"error": f"max must be between 1 and {ANON_LISTEN_MAX_LIMIT}"}), 400
+    node = _sip_local_node()
+    if enabled and not node:
+        return jsonify({"error": "No local node configured"}), 500
+    set_setting("anon_listen_max", str(mx))
+    if enabled:
+        if not cur["secret"]:
+            set_setting("anon_listen_secret", generate_sip_secret())
+        if not cur["link_name"] or not cur["enabled"]:
+            try:
+                ncs = (lookup_node(node) or {}).get("callsign", "")
+            except Exception:
+                ncs = ""
+            set_setting("anon_listen_link", anon_listen_link_name(ncs))
+        set_setting("anon_listen_enabled", "1")
+    else:
+        set_setting("anon_listen_enabled", "0")
+        set_setting("anon_listen_secret", "")
+    _anon_listen_link_cached.cache_clear()
+    by = session.get('username', '?')
+    # Turning it off forces the reload and the hangup on every Off save, not
+    # only the first: if either failed before, the files are already
+    # unchanged and the setting already off, so nothing else would retry it,
+    # and guests holding the old secret could keep calling in.
+    prov = sip_provision_accounts(f"guest listening {'on' if enabled else 'off'} by {by}",
+                                  force_reload=not enabled)
+    warning = None
+    if not enabled:
+        h = _sip_hangup_endpoint_channels_detail(ANON_LISTEN_ENDPOINT)
+        still_loaded = _sip_loaded_rpt_mode(ANON_LISTEN_ENDPOINT, node) if node else None
+        if h["error"] or still_loaded is not None or not prov.get("ok"):
+            warning = ("Guest listening is off in HenWen, but Asterisk may still accept guest "
+                       "calls. See the HenWen log, then save Off again to retry.")
+            log("WARN", f"[SIP] Guest shutdown incomplete: reload_ok={prov.get('ok')} "
+                        f"context_loaded={still_loaded is not None} hangup_error={h['error']}")
+    a = anon_listen_settings()
+    log("INFO", f"[SIP] Guest listening {'enabled' if enabled else 'disabled'} by {by}"
+                f" (cap {a['max']}, link {a['link_name'] or '-'})")
+    body = _users_sip_response({"ok": True, "enabled": a["enabled"], "max": a["max"],
+                                "link_name": a["link_name"]}, prov)
+    if warning:
+        body["warning"] = warning
+    return jsonify(body)
 
 
 @app.route("/api/sip-users/apply", methods=["POST"])
@@ -15704,8 +15935,63 @@ remove_existing=yes
 _USER_DIALPLAN_TEMPLATE = """[{context}]
 ; {callsign} -- generated by HenWen, do not edit by hand.
 exten => {node},1,Answer()
- same => n,Rpt({node},P,{link_name})
+ same => n,Rpt({node},{rpt_mode},{link_name})
  same => n,Hangup()
+"""
+
+# Rpt() phone-mode options. 'Pm' is the same native phone call with
+# phone_monitor set, and app_rpt's handle_link_phone_dtmf() returns before
+# acting on any digit for such a link, so *99 cannot key it (app_rpt 3.10.8,
+# app_rpt.c:2199; it is the only thing phone_monitor changes). The other ways
+# a link keys do not apply to a PJSIP caller: AST_CONTROL_RADIO_KEY is never
+# emitted by chan_pjsip, and an in-dialog SIP MESSAGE arrives as
+# AST_FRAME_TEXT_DATA, which app_rpt's link loop ignores (it parses only
+# AST_FRAME_TEXT). See docs/app-rpt-audio-notes.md.
+RPT_MODE_TX     = "P"
+RPT_MODE_LISTEN = "Pm"
+
+# Guest listening (issue #60): one shared, owner-enabled endpoint for
+# visitors who are not logged in. Always Pm. GROUP_COUNT caps how many guest
+# calls the node carries at once (each is a softmix member and an app_rpt
+# link thread); a call over the cap is refused with cause 17, which the
+# browser sees as 486 Busy. GROUP_COUNT counts this channel too, hence '>'.
+ANON_LISTEN_ENDPOINT = "henwen-listener"
+ANON_LISTEN_MAX_DEFAULT = 5
+ANON_LISTEN_MAX_LIMIT   = 50
+
+_LISTENER_PJSIP_TEMPLATE = """[{endpoint}]
+type=endpoint
+context={endpoint}
+disallow=all
+allow=ulaw
+webrtc=yes
+dtls_auto_generate_cert=yes
+auth={endpoint}-auth
+aors={endpoint}
+callerid="{link_name}" <{link_name}>
+rtp_timeout=60
+rtp_timeout_hold=60
+
+[{endpoint}-auth]
+type=auth
+auth_type=userpass
+username={endpoint}
+password={secret}
+
+[{endpoint}]
+type=aor
+max_contacts={max_contacts}
+remove_existing=yes
+"""
+
+_LISTENER_DIALPLAN_TEMPLATE = """[{endpoint}]
+; Guest listeners (issue #60) -- generated by HenWen, do not edit by hand.
+exten => {node},1,Set(GROUP(henwen)=listener)
+ same => n,GotoIf($[${{GROUP_COUNT(listener@henwen)}} > {max}]?full)
+ same => n,Answer()
+ same => n,Rpt({node},{rpt_mode},{link_name})
+ same => n,Hangup()
+ same => n(full),Hangup(17)
 """
 
 
@@ -15769,20 +16055,53 @@ def render_pjsip_user(callsign, secret):
     return _PJSIP_USER_TEMPLATE.format(secret=secret, **sip_identity(callsign))
 
 
-def render_user_dialplan(callsign, node):
+def render_user_dialplan(callsign, node, listen_only=False):
     """This account's context: exactly one extension, its own node in
     phone-control mode, under its own link name.
 
-    Phone-control mode ('P') means PTT is DTMF *99, so this credential CAN
-    key the transmitter. That is decision D1-a in docs/HENWEN2-PLAYBOOK.md,
-    taken deliberately: per-user credentials make abuse attributable and
-    instantly revocable, and users.listen_only stays an application-level
-    gate rather than an enforced one. app_rpt's phone_functions stanza is
-    node-wide, so a restricted function set cannot be selected per call; the
-    enforced alternatives are recorded in the playbook as D1-b and D1-d."""
+    Phone-control mode ('P') means PTT is DTMF *99, so a transmitting
+    account's credential CAN key the transmitter. That is decision D1-a in
+    docs/HENWEN2-PLAYBOOK.md: per-user credentials make abuse attributable
+    and instantly revocable. A listen-only account gets 'Pm' instead, which
+    app_rpt enforces per call (see RPT_MODE_LISTEN), so its credential
+    cannot key from any SIP client."""
     ident = dict(sip_identity(callsign))
     ident['node'] = str(int(node))   # same guard _start_broadcast() uses
+    ident['rpt_mode'] = RPT_MODE_LISTEN if listen_only else RPT_MODE_TX
     return _USER_DIALPLAN_TEMPLATE.format(**ident)
+
+
+def anon_listen_link_name(node_callsign):
+    """The app_rpt link name guest listeners share: the node's callsign
+    marked as a listener (issue #60), e.g. WE8CHZ-LISTENER. Letter-led so
+    app_rpt never treats it as a node number; HENWEN-LISTENER when the node
+    has no usable callsign. Duplicate names are fine for a non-numeric
+    link: app_rpt keeps its links in an unsorted list with no reject flag."""
+    cs = re.sub(r'[^A-Z0-9]', '', str(node_callsign or '').upper())[:9]
+    if not cs or not cs[0].isalpha():
+        cs = "HENWEN"
+    return cs + "-LISTENER"
+
+
+def render_listener_pjsip(listener):
+    secret = str(listener.get('secret') or '')
+    if not _SIP_SECRET_RE.match(secret):
+        raise ValueError("guest listener secret must be 20-128 URL-safe characters")
+    mx = int(listener['max'])
+    return _LISTENER_PJSIP_TEMPLATE.format(
+        endpoint=ANON_LISTEN_ENDPOINT, secret=secret,
+        link_name=listener['link_name'], max_contacts=max(mx, 1) * 2)
+
+
+def render_listener_dialplan(listener, node):
+    if not re.match(r'^[A-Z][A-Z0-9]{0,8}-LISTENER$', str(listener.get('link_name') or '')):
+        raise ValueError("bad guest listener link name")
+    mx = int(listener['max'])
+    if not 1 <= mx <= ANON_LISTEN_MAX_LIMIT:
+        raise ValueError("guest listener cap out of range")
+    return _LISTENER_DIALPLAN_TEMPLATE.format(
+        endpoint=ANON_LISTEN_ENDPOINT, node=str(int(node)), max=mx,
+        rpt_mode=RPT_MODE_LISTEN, link_name=listener['link_name'])
 
 
 def _fail_closed_on_duplicates(entries):
@@ -15798,8 +16117,8 @@ def _fail_closed_on_duplicates(entries):
     `rpt lstats`. Rendering a file where one silently shadows the other would
     be worse than rendering nothing."""
     seen = {}
-    for callsign, _rest in entries:
-        ident = sip_identity(callsign)
+    for entry in entries:
+        ident = sip_identity(entry[0])
         key = ident['endpoint']
         if key in seen:
             raise ValueError(
@@ -15809,22 +16128,30 @@ def _fail_closed_on_duplicates(entries):
         seen[key] = ident['callsign']
 
 
-def render_pjsip_users(accounts):
+def render_pjsip_users(accounts, listener=None):
     """The whole generated PJSIP include file, for accounts that have a
-    callsign and a secret. `accounts` is an iterable of (callsign, secret)."""
-    entries = [(c, s) for c, s in accounts]
+    callsign and a secret. `accounts` is an iterable of (callsign, secret)
+    or (callsign, secret, listen_only); `listener` is the guest endpoint's
+    settings (anon_listen_settings()) or None."""
+    entries = [tuple(a) for a in accounts]
     _fail_closed_on_duplicates(entries)
-    body = "\n".join(render_pjsip_user(c, s) for c, s in entries)
-    return _GENERATED_HEADER.format(what="PJSIP endpoints") + body
+    parts = [render_pjsip_user(e[0], e[1]) for e in entries]
+    if listener:
+        parts.append(render_listener_pjsip(listener))
+    return _GENERATED_HEADER.format(what="PJSIP endpoints") + "\n".join(parts)
 
 
-def render_user_dialplans(accounts):
+def render_user_dialplans(accounts, listener=None, node=None):
     """The whole generated dialplan include file. `accounts` is an iterable of
-    (callsign, node)."""
-    entries = [(c, n) for c, n in accounts]
+    (callsign, node) or (callsign, node, listen_only); `listener` adds the
+    guest context on `node`."""
+    entries = [tuple(a) for a in accounts]
     _fail_closed_on_duplicates(entries)
-    body = "\n".join(render_user_dialplan(c, n) for c, n in entries)
-    return _GENERATED_HEADER.format(what="per-user dialplan contexts") + body
+    parts = [render_user_dialplan(e[0], e[1], bool(e[2]) if len(e) > 2 else False)
+             for e in entries]
+    if listener:
+        parts.append(render_listener_dialplan(listener, node))
+    return _GENERATED_HEADER.format(what="per-user dialplan contexts") + "\n".join(parts)
 
 
 # The generated files live in Asterisk's own custom/ directory, which already
@@ -15922,16 +16249,19 @@ def sip_include_status(pjsip_conf="/etc/asterisk/pjsip.conf",
     return out
 
 
-def write_sip_user_files(accounts, node):
+def write_sip_user_files(accounts, node, listener=None):
     """Render and write both generated files for `accounts`, an iterable of
-    (callsign, secret). Returns which files changed.
+    (callsign, secret) or (callsign, secret, listen_only), plus the guest
+    endpoint when `listener` is given. Returns which files changed.
 
     Raises before writing anything if two accounts collide (see
     _fail_closed_on_duplicates) -- so a bad set never half-lands, leaving one
     file describing endpoints the other file has no contexts for."""
-    rows = [(c, s) for c, s in accounts]
-    pjsip_text    = render_pjsip_users(rows)
-    dialplan_text = render_user_dialplans([(c, node) for c, _s in rows])
+    rows = [tuple(a) for a in accounts]
+    pjsip_text    = render_pjsip_users(rows, listener)
+    dialplan_text = render_user_dialplans(
+        [(r[0], node, bool(r[2]) if len(r) > 2 else False) for r in rows],
+        listener, node)
     return {
         "pjsip_changed":    _atomic_write_if_changed(SIP_USERS_CONF, pjsip_text),
         "dialplan_changed": _atomic_write_if_changed(SIP_USERS_DIALPLAN, dialplan_text),
@@ -15986,20 +16316,77 @@ def _sip_session_link(peer):
         return False
     if p.startswith('0'):
         return True
+    if _anon_listen_link(p):
+        return True
     return p.upper() in _sip_session_callsigns()
 
 
 def _sip_identity_rows(db=None):
-    """(callsign, secret) for every account that has both -- the input the
-    renderers want. Order is by callsign so the rendered file is stable
+    """(callsign, secret, listen_only) for every account that has a callsign
+    and a secret -- the input the renderers want. listen_only is the
+    effective flag: it only applies to role 'user' (the same rule
+    /api/users enforces), so a stale flag on a promoted account does not
+    take its PTT away. Order is by callsign so the rendered file is stable
     across runs, which is what lets _atomic_write_if_changed() say "nothing
     changed"."""
     rows = (db or get_db()).execute(
-        "SELECT callsign, sip_secret FROM users "
+        "SELECT callsign, sip_secret, (listen_only=1 AND role='user') AS lo FROM users "
         "WHERE callsign IS NOT NULL AND callsign != '' "
         "AND sip_secret IS NOT NULL AND sip_secret != '' "
         "ORDER BY callsign COLLATE NOCASE").fetchall()
-    return [(r["callsign"], r["sip_secret"]) for r in rows]
+    return [(r["callsign"], r["sip_secret"], bool(r["lo"])) for r in rows]
+
+
+@_ttl_cached(30)
+def _sip_listen_only_callsigns():
+    """Callsigns whose context is Pm. The keyed monitor skips their *99:
+    the digits still raise DTMFEnd, but app_rpt ignores them, and a keyed
+    light for a call that cannot transmit would be a lie."""
+    try:
+        return frozenset(r[0].upper() for r in _sip_identity_rows() if r[2])
+    except Exception as e:
+        log("WARN", f"[SIP] Could not read listen-only callsigns: {e}")
+        return frozenset()
+
+
+def anon_listen_settings(db=None):
+    """Guest listening's saved state (issue #60): enabled, max, link_name,
+    secret. Kept in the settings table; the secret exists only while the
+    feature is on."""
+    d = db or get_db()
+
+    def g(k, default=None):
+        row = d.execute("SELECT value FROM settings WHERE key=?", (k,)).fetchone()
+        return row["value"] if row else default
+    try:
+        mx = int(g("anon_listen_max", ANON_LISTEN_MAX_DEFAULT))
+    except (TypeError, ValueError):
+        mx = ANON_LISTEN_MAX_DEFAULT
+    return {"enabled": g("anon_listen_enabled", "0") == "1",
+            "max": min(max(mx, 1), ANON_LISTEN_MAX_LIMIT),
+            "link_name": g("anon_listen_link", "") or "",
+            "secret": g("anon_listen_secret", "") or ""}
+
+
+def _anon_listener_for_render(db=None):
+    """The listener dict the renderers take, or None when guest listening is
+    off or incomplete."""
+    a = anon_listen_settings(db)
+    if a["enabled"] and a["secret"] and a["link_name"]:
+        return a
+    return None
+
+
+@_ttl_cached(30)
+def _anon_listen_link_cached():
+    a = anon_listen_settings()
+    return a["link_name"].upper() if a["enabled"] and a["link_name"] else ""
+
+
+def _anon_listen_link(peer):
+    """True for the shared guest-listener link name."""
+    name = _anon_listen_link_cached()
+    return bool(name) and str(peer or '').upper() == name
 
 
 def _sip_local_node():
@@ -16114,8 +16501,11 @@ def sip_provision_accounts(reason="", force_reload=False, db=None):
                 log("WARN", f"[SIP] Provisioning skipped"
                             f"{' (' + reason + ')' if reason else ''}: {result['error']}")
                 return result
-            w = write_sip_user_files(rows, node)
+            w = write_sip_user_files(rows, node, _anon_listener_for_render(db))
             _sip_session_callsigns.cache_clear()
+            _sip_listen_only_callsigns.cache_clear()
+            _anon_listen_link_cached.cache_clear()
+            _sip_loaded_rpt_mode_clear()
             result["pjsip_changed"]    = w["pjsip_changed"]
             result["dialplan_changed"] = w["dialplan_changed"]
             inc = sip_include_status()
@@ -16159,7 +16549,7 @@ def _sip_startup_provision(attempts=12, delay=10, sleep=time.sleep):
     force, result, err = False, None, "AMI never connected"
     for _ in range(attempts):
         try:
-            if not _sip_identity_rows():
+            if not _sip_identity_rows() and not _anon_listener_for_render():
                 return None
         except Exception as e:
             # A background thread must log and keep going, not die silently.
@@ -16311,7 +16701,7 @@ def _sip_keyed_handle_event(ev, now=None):
     if name != "DTMFEnd" or ev.get("Direction", "Received") != "Received":
         return None
     cs = _sip_event_callsign(ev)
-    if not cs:
+    if not cs or cs in _sip_listen_only_callsigns():
         return None
     digit = str(ev.get("Digit") or "")[:1]
     if not digit:

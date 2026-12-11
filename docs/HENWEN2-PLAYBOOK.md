@@ -145,7 +145,7 @@ Links for people, `outstreamcmd` for machines.
 
 | ID | Decision | Status |
 |----|----------|--------|
-| D1 | How TX is restricted | **Software-only** (owner's call). Per-user credentials make abuse attributable and revocable; every `*99` is logged server-side. D1-c spiked in Phase 1; D1-b held in reserve. |
+| D1 | How TX is restricted | **Software-only for accounts that may transmit** (owner's call). Per-user credentials make abuse attributable and revocable; every `*99` is logged server-side. **Listen-only accounts and guests are enforced per call with `Rpt(...,Pm)`** (2026-12-11, issue #60; see `docs/app-rpt-audio-notes.md`). |
 | D2 | Does an explicit "arm" step stay before keying RF? | **Answered: no.** Connecting is enough. Three controls: **PTT** (hold to talk), **MUTE** (silences received audio), **RECORD** (unchanged). See "D2 as decided" below. |
 | D3 | HTTPS mandatory (no choice — WebRTC); do we ship coturn? | **Answered: start with STUN + the legacy fallback**, instrumented. Owner's preference was coturn + TLS-ALPN demux and they accepted starting simpler. See "D3 as decided" below. |
 | D4 | Repo visibility | Defaulted to **private** at creation; since made **public**, which `scripts/update.sh`'s self-update needs: it fetches over plain HTTPS with no credentials. |
@@ -410,7 +410,7 @@ per-listener (bridge member + link thread + DTLS-SRTP).
 | **2** ✅ | `users.callsign`, per-user SIP provisioning, per-user dialplan/context, revocation | A second account registers and hears node audio on its own credential. **Built:** PR #1 (schema, renderers, writer) merged; PR #2 (assignment route + Manager field, provisioning trigger + reload, revocation incl. hangup of live calls, `setup/sip-users/apply.sh`, `/api/tx/config` per-user identity, connector exclusion) open and deployed. **Verified live 2026-11-10** (N8GMZ registered and heard node audio on its own credential). |
 | **3** ✅ | Frontend: one call = audio; connect / MUTE / PTT | Two accounts connected at once, neither hears itself, PTT keys. **Built (PR #3):** `/api/audio/session` + `_doStartListenSIP()`; mic up front, PTT bar on confirm, playback-side Mute, no keyed RX mute, 1.x stream as the instrumented fallback. **Verified live 2026-11-10** (three accounts at once, no self-echo, PTT from each, zero fallbacks). |
 | **4** | Recording + stream relay onto `outstreamcmd` | A mid-QSO forced ID provably appears in a recording |
-| **5** | Delete the old pipeline and its tests; wire `listen_only`; classify session links by live channel rather than name (may land earlier, with issue #5 step 3) | Full suite green on a smaller codebase |
+| **5** | Delete the old pipeline and its tests; ~~wire `listen_only`~~ (done early, 2026-12-11: `Pm`); classify session links by live channel rather than name (may land earlier, with issue #5 step 3) | Full suite green on a smaller codebase |
 | **6** | Scaling measurement, concurrency cap, TURN, 1.x→2.0 migration | Documented concurrent-session ceiling |
 
 ### Phase 1 spike list
