@@ -4455,14 +4455,17 @@ function nwsSelectedEventTypes() {
   return Array.prototype.map.call(checks, function(c) { return c.value; });
 }
 
+/* Local node numbers from rpt.conf, rendered into the page by /henwen-manager.
+   The node selects used to scrape these from the per-node editor pages
+   (#page-node-<n>), which went away with the ASL Web UI handover and left
+   every select reading "(no nodes found)". */
+var _MANAGER_NODES = {{ nodes|map('string')|list|tojson }};
+function managerNodes() { return _MANAGER_NODES.slice(); }
+
 function populateNwsNodeSelect() {
   var sel = document.getElementById('nws-node');
   if (!sel) return;
-  var nodes = [];
-  document.querySelectorAll('[id^="page-node-"]').forEach(function(el) {
-    var m = el.id.match(/^page-node-(\d+)$/);
-    if (m) nodes.push(m[1]);
-  });
+  var nodes = managerNodes();
   sel.innerHTML = '';
   nodes.forEach(function(n) {
     var o = document.createElement('option'); o.value = n; o.textContent = n; sel.appendChild(o);
@@ -6150,11 +6153,7 @@ async function recSave() {
 function populateRelayNodeSelect() {
   var sel = document.getElementById('relay-node');
   if (!sel) return;
-  var nodes = [];
-  document.querySelectorAll('[id^="page-node-"]').forEach(function(el) {
-    var m = el.id.match(/^page-node-(\d+)$/);
-    if (m) nodes.push(m[1]);
-  });
+  var nodes = managerNodes();
   var current = sel.value;
   sel.innerHTML = '';
   nodes.forEach(function(n) {
@@ -6546,11 +6545,7 @@ var _stressAmiStartedAt   = null;
 function populateStressTestNodeSelect() {
   var sel = document.getElementById('stress-audio-node');
   if (!sel) return;
-  var nodes = [];
-  document.querySelectorAll('[id^="page-node-"]').forEach(function(el) {
-    var m = el.id.match(/^page-node-(\d+)$/);
-    if (m) nodes.push(m[1]);
-  });
+  var nodes = managerNodes();
   var current = sel.value;
   sel.innerHTML = '';
   nodes.forEach(function(n) {
@@ -7606,12 +7601,7 @@ async function checkNodeDB() {
 function populateAnnNodeSelect() {
   var sel = document.getElementById('ann-node');
   if (!sel) return;
-  var opts = document.querySelectorAll('[id^="page-node-"]');
-  var nodes = [];
-  opts.forEach(function(el) {
-    var m = el.id.match(/^page-node-(\d+)$/);
-    if (m) nodes.push(m[1]);
-  });
+  var nodes = managerNodes();
   sel.innerHTML = '';
   nodes.forEach(function(n) {
     var o = document.createElement('option');
@@ -7943,11 +7933,7 @@ var _dtmfSeq   = '';
 var _dtmfHist  = [];
 
 function populateDtmfNodeSelect() {
-  var nodes = [];
-  document.querySelectorAll('[id^="page-node-"]').forEach(function(el) {
-    var m = el.id.match(/^page-node-(\d+)$/);
-    if (m) nodes.push(m[1]);
-  });
+  var nodes = managerNodes();
   var sel = document.getElementById('dtmf-node');
   if (!sel) return;
   sel.innerHTML = '';
@@ -8055,11 +8041,7 @@ async function dtmfFunction(family, fn) {
 var _nidPollTimer = null;
 
 function populateIdNodeSelect() {
-  var nodes = [];
-  document.querySelectorAll('[id^="page-node-"]').forEach(function(el) {
-    var m = el.id.match(/^page-node-(\d+)$/);
-    if (m) nodes.push(m[1]);
-  });
+  var nodes = managerNodes();
   var sel = document.getElementById('nid-node');
   if (!sel) return;
   sel.innerHTML = '';
@@ -8588,11 +8570,7 @@ async function naRemove(list, local, node) {
 var _scPollTimer = null;
 
 function populateConnNodeSelects() {
-  var nodes = [];
-  document.querySelectorAll('[id^="page-node-"]').forEach(function(el) {
-    var m = el.id.match(/^page-node-(\d+)$/);
-    if (m) nodes.push(m[1]);
-  });
+  var nodes = managerNodes();
   ['sc-local', 'diag-local'].forEach(function(selId) {
     var sel = document.getElementById(selId);
     if (!sel) return;
