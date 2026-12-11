@@ -8287,6 +8287,9 @@ var _listenLastJumpTs  = 0;              // performance.now() of the last hard s
    log lines — lets a listener-reported "chopped audio" moment be correlated
    against the pipeline without needing devtools open during a live test. */
 function _audioClientLog(node, type, detail) {
+  /* Login-only on the server; a guest listener (issue #60) has no session,
+     so don't send lines that would only come back 401. */
+  if (!window._kioskRole) return;
   try {
     apiFetch('/api/audio/client-log', {
       method: 'POST',
@@ -8438,6 +8441,13 @@ function _startListen(manual) {
       }
       if (d.sip && _sipCapable() && !_sipBlocked()) {
         _doStartListenSIP(audio, node, d);
+        return;
+      }
+      if (d.identity === 'anonymous') {
+        /* Guests have no stream to fall back to: it needs a login. */
+        _stopListen();
+        sbToast(_sipCapable() ? 'Guest audio keeps failing here. Try again later, or log in.'
+                              : 'Guest listening needs HTTPS and a WebRTC browser. Log in to use the standard stream.', false);
         return;
       }
       if (d.sip && !_sipCapable()) {
@@ -9271,6 +9281,10 @@ function _doStartListenSIP(audio, node, cfg) {
 
   _loadJsSIP().then(function() {
     if (stale()) return null;
+    /* A call that cannot transmit (listen-only account, guest) never asks
+       for the microphone: the silent track keeps RTP flowing for
+       rtp_timeout, and the server's Rpt(...,Pm) ignores DTMF anyway. */
+    if (!_sip.canTx) { _sip.micOk = false; return _sipSilentStream(); }
     /* Mic up front (D2). _txBuildMicChain() is the Arm-TX mic chain: the
        same gain slider, meter and device/processing choices apply here. */
     return _txBuildMicChain().then(function(stream) {
@@ -9337,9 +9351,15 @@ function _doStartListenSIP(audio, node, cfg) {
         _listenActive = true;
         _listenSetBtn('<svg class="icon"><use href="#icon-headphones"></use></svg> Stop', 'var(--green)', false);
         if (_sip.canTx) _sipShowPtt(true);
-        sbToast('Monitoring node ' + node + ' as ' + sip.callsign + ' — direct call'
-                + (_sip.canTx ? ', PTT ready' : (_sip.micOk ? '' : ' (microphone unavailable, listening only)')),
-                true);
+        if (_sipIsGuest()) {
+          sbToast('Listening to node ' + node + ' as a guest', true);
+        } else {
+          sbToast('Monitoring node ' + node + ' as ' + sip.callsign + ' — direct call'
+                  + (_sip.canTx ? ', PTT ready'
+                     : (cfg.listen_only ? ' (listen only)'
+                        : (_sip.micOk ? '' : ' (microphone unavailable, listening only)'))),
+                  true);
+        }
         _audioClientLog(node, 'sip-connected', 'callsign=' + sip.callsign + ' link=' + sip.link_name
                         + ' mic=' + _sip.micOk + ' tx=' + _sip.canTx);
         _sipWatchMedia(s, node, stale);
@@ -9349,7 +9369,13 @@ function _doStartListenSIP(audio, node, cfg) {
         if (e.originator === 'local') _txDiag('dtmf', 'sent ' + e.dtmf.tone);
       });
       s.on('failed', function(e) {
-        if (!stale()) _sipFallback('call-failed:' + (e.cause || ''));
+        if (stale()) return;
+        if (_sipIsGuest() && e.cause === 'Busy') {
+          /* Over the owner's guest cap: Hangup(17) in the guest context. */
+          _sipGuestStop('Guest listening is full right now. Try again later, or log in.');
+          return;
+        }
+        _sipFallback('call-failed:' + (e.cause || ''));
       });
       s.on('ended', function(e) {
         if (!stale()) _sipEnded(e);
@@ -9448,7 +9474,23 @@ function _sipRecover(detail) {
   _startListen();
 }
 
+function _sipIsGuest() {
+  return !!(_sip.cfg && _sip.cfg.identity === 'anonymous');
+}
+
+/* A guest has no 1.x stream to fall back to (it needs a login), so a
+   failed guest call just stops, with a reason. */
+function _sipGuestStop(msg) {
+  _stopListen();   /* tears the call down too */
+  sbToast(msg, false);
+}
+
 function _sipFallback(reason) {
+  if (_sipIsGuest()) {
+    _sip.failures.push(Date.now());
+    _sipGuestStop('Could not connect guest audio (' + reason.split(':')[0] + '). Try again, or log in.');
+    return;
+  }
   var node = _sip.node, audio = document.getElementById('node-audio');
   _audioClientLog(node, 'sip-fallback', reason);
   _sip.failures.push(Date.now());
