@@ -2399,7 +2399,7 @@ def api_login_2fa():
     log("INFO", f"[AUTH] API Login: '{user['username']}' (role={user['role']}, via 2FA)")
     return jsonify({"ok": True, "role": user["role"], "username": user["username"],
                     "restrict_disconnect": bool(user["restrict_disconnect"]),
-                    "listen_only": bool(user["listen_only"]),
+                    "listen_only": bool(user["listen_only"]) and user["role"] == "user",
                     "csrf_token": generate_csrf()})
 
 

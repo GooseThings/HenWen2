@@ -6346,6 +6346,12 @@ function _kioskLoginComplete(d) {
   window._kioskRestrictDisconnect = !!d.restrict_disconnect;
   window._kioskListenOnly = !!d.listen_only;
   window._audioSessionNoTx = false;   /* re-asked on the next Listen */
+  /* Logged in while listening as a guest: swap the shared guest call for
+     this account's own, so it gets its own link (and PTT if allowed). */
+  if (typeof _sipIsGuest === 'function' && _sipIsGuest() && (_sip.session || _sip.active)) {
+    _stopListen();
+    setTimeout(function() { _startListen(true); }, 300);
+  }
   /* session.clear() on the server invalidated the CSRF token from the meta tag;
      refresh _csrfToken so subsequent apiFetch calls don't get 400s. */
   if (d.csrf_token) _csrfToken = d.csrf_token;
@@ -9545,6 +9551,10 @@ function _sipTeardown() {
   var a = document.getElementById('node-audio');
   if (a && a.srcObject) a.srcObject = null;
   _sip.active = false; _sip.micOk = false; _sip.canTx = false; _sip.wsLostAt = 0;
+  /* A call that could not transmit kept Arm TX hidden; re-check now that
+     it is gone (e.g. a guest who logged in and pressed Stop). */
+  window._audioSessionNoTx = false;
+  _txUpdateBtn();
   return had;
 }
 
