@@ -1,10 +1,13 @@
 ###############################################
-###              HenWen Service             ###
+###            HenWen 2.0 Service           ###
 ###############################################
-# https://www.github.com/GooseThings/HenWen/
+# https://github.com/GooseThings/HenWen2
 #
+# Template: scripts/install.sh copies this to
+# /etc/systemd/system/HenWen2.service, replaces SECRET_KEY with a random one,
+# and scripts/ami-setup.sh fills in AMI_SECRET.
 [Unit]
-Description=HenWen AllStarLink 3 Node Manager
+Description=HenWen 2.0 AllStarLink 3 Node Manager
 After=network.target asterisk.service
 Wants=asterisk.service
 
@@ -12,8 +15,8 @@ Wants=asterisk.service
 Type=simple
 User=asterisk
 Group=asterisk
-WorkingDirectory=/opt/HenWen
-ExecStart=/opt/HenWen/venv/bin/gunicorn --workers 1 --worker-class gthread --threads 8 --bind 0.0.0.0:5000 --timeout 120 --log-level info app:app
+WorkingDirectory=/opt/HenWen2
+ExecStart=/opt/HenWen2/venv/bin/gunicorn --workers 1 --worker-class gthread --threads 8 --bind 0.0.0.0:5000 --timeout 120 --log-level info app:app
 Restart=on-failure
 RestartSec=5
 
@@ -28,10 +31,12 @@ Environment="AMI_SECRET=yourpassword"
 Environment=RPT_CONF_PATH=/etc/asterisk/rpt.conf
 Environment=MANAGER_CONF=/etc/asterisk/manager.conf
 Environment=BACKUP_DIR=/etc/asterisk/rpt_backups
-Environment=DB_PATH=/etc/asterisk/henwen.db
+Environment=DB_PATH=/etc/asterisk/henwen2.db
 # Announcement/ID sound files — must be under Asterisk's astdatadir/sounds/
 # so that "rpt localplay <node> henwen/<slug>" resolves correctly.
 Environment=SOUNDS_DIR=/usr/share/asterisk/sounds/henwen
+# Piper TTS voice models, downloaded on first use.
+Environment=TTS_VOICES_DIR=/var/lib/asterisk/henwen_tts_voices
 
 # ── Network ──────────────────────────────────────────────────────────────
 Environment=PORT=5000
@@ -51,7 +56,7 @@ Environment=SECRET_KEY=henwen-change-me-in-production
 # output for every AMI command, config parse, and API call.
 # Uncomment to enable verbose debug logging:
 #Environment=LOG_LEVEL=DEBUG
-# Path to the Asterisk log file shown in the Asterisk Console page.
+# Asterisk's log, watched by the resource-leak monitor.
 Environment=ASTERISK_LOG_PATH=/var/log/asterisk/messages.log
 
 [Install]

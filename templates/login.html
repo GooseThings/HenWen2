@@ -4,7 +4,7 @@
 {% include '_basepath.html' %}
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>HenWen | {% if mfa_stage %}Verification Code{% elif setup_mode %}Create Account{% else %}Sign In{% endif %}</title>
+<title>HenWen | {% if mfa_stage %}Verification Code{% elif db_error %}Can't Open Database{% elif setup_mode %}Create Account{% else %}Sign In{% endif %}</title>
 <script>(function(){var t=localStorage.getItem('henwen-theme')||localStorage.getItem('asl3ez-theme');if(t)document.documentElement.setAttribute('data-theme',t);if(t==='custom'){try{var c=JSON.parse(localStorage.getItem('henwen-custom-colors')||'{}'),r=document.documentElement.style,k;for(k in c){if(c[k])r.setProperty('--'+k,c[k]);}}catch(e){}}})();</script>
 <style>
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -190,6 +190,24 @@ h2 {
   margin-bottom: 14px;
 }
 
+.field-hint {
+  font-size: 0.76rem;
+  color: var(--text2);
+  margin-top: 4px;
+  line-height: 1.4;
+}
+
+.dberr p { font-size: 0.85rem; color: var(--text3); line-height: 1.5; margin: 0 0 10px; }
+.dberr code, .dberr pre {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  background: var(--bg3, var(--bg));
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.dberr code { padding: 1px 4px; }
+.dberr pre { padding: 8px 10px; white-space: pre-wrap; word-break: break-all; margin: 0 0 12px; }
+
 label {
   display: block;
   font-size: 0.83rem;
@@ -262,11 +280,22 @@ button[type=submit]:hover {
     <a href="{{ request.script_root }}/login" style="color:var(--accent);font-size:0.82rem;text-decoration:none">Back to sign in</a>
   </div>
 
+  {% elif db_error %}
+  <h2>HenWen can't open its database</h2>
+  <div class="dberr">
+    <p>HenWen keeps its accounts in <code>{{ db_error.path }}</code> and can't open it, so nobody can sign in or create the first account until this is fixed. Nothing has been lost.</p>
+    <pre>{{ db_error.detail }}</pre>
+    <p>The service runs as the <code>{{ db_error.user }}</code> user, which must be able to write the folder <code>{{ db_error.dir }}</code> (the database keeps two small files next to it). On AllStarLink 3 that user owns <code>/etc/asterisk</code>. Check, then restart HenWen:</p>
+    <pre>ls -ld {{ db_error.dir }} {{ db_error.path }}
+sudo systemctl restart {{ db_error.service }}</pre>
+    <p>Then reload this page. The details are also in <code>journalctl -u {{ db_error.service }}</code>.</p>
+  </div>
+
   {% else %}
-  <h2>{% if setup_mode %}Create Account{% else %}Sign In{% endif %}</h2>
+  <h2>{% if setup_mode %}Create the Owner account{% else %}Sign In{% endif %}</h2>
 
   {% if setup_mode %}
-  <p class="hint">No account exists yet. Create one to secure access to this node manager. This first account becomes the node <strong>Owner</strong>, with full access.</p>
+  <p class="hint">Welcome to HenWen. No account exists yet, so the first step is to create one. This account becomes the node's <strong>Owner</strong>, with full access, and can then add everyone else. Next you'll see a short Getting Started checklist that walks you through the rest of the setup.</p>
   {% endif %}
 
   {% if error %}
@@ -278,13 +307,19 @@ button[type=submit]:hover {
     <div class="fg">
       <label for="username">Username</label>
       <input type="text" id="username" name="username" autocomplete="username"
+             value="{{ username or '' }}"
+             {% if setup_mode %}minlength="2" maxlength="32" pattern="[A-Za-z0-9_.\-]{2,32}"
+             title="2 to 32 characters: letters, digits, and . _ -" autocapitalize="none" spellcheck="false"{% endif %}
              required autofocus>
+      {% if setup_mode %}<div class="field-hint">2 to 32 characters: letters, digits, and <code>.</code> <code>_</code> <code>-</code>. No spaces.</div>{% endif %}
     </div>
     <div class="fg">
       <label for="password">Password</label>
       <input type="password" id="password" name="password"
              autocomplete="{% if setup_mode %}new-password{% else %}current-password{% endif %}"
+             {% if setup_mode %}minlength="8" maxlength="256"{% endif %}
              required>
+      {% if setup_mode %}<div class="field-hint">At least 8 characters. Passwords known from public data breaches are refused. It can't be recovered, so keep it somewhere safe.</div>{% endif %}
     </div>
     {% if setup_mode %}
     <div class="fg">

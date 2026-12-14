@@ -587,6 +587,23 @@ input:checked + .slider::before  { transform: translateX(16px); background: var(
 .badge-warn{ background: rgba(210,153,34,0.12); color: var(--warn);   border: 1px solid rgba(210,153,34,0.3); }
 
 .muted      { color: var(--text2); font-size: 0.88rem; }
+
+/* Getting Started checklist (dashboard, owner/superuser) */
+.setup-list { list-style: none; margin: 0; padding: 0; }
+.setup-item { display: flex; gap: 10px; padding: 10px 0; border-top: 1px solid var(--border); }
+.setup-item:first-child { border-top: 0; padding-top: 0; }
+.setup-mark { flex: 0 0 22px; height: 22px; border-radius: 50%; display: flex; align-items: center;
+  justify-content: center; font-size: 0.8rem; font-weight: 700; border: 1px solid var(--border); color: var(--text2); }
+.setup-item.done .setup-mark { background: rgba(63,185,80,0.15); border-color: rgba(63,185,80,0.4); color: var(--green); }
+.setup-item.todo.required .setup-mark { border-color: rgba(210,153,34,0.6); color: var(--warn); }
+.setup-main { flex: 1; min-width: 0; }
+.setup-title { font-weight: 600; font-size: 0.92rem; }
+.setup-item.done .setup-title { color: var(--text2); }
+.setup-detail { font-size: 0.84rem; color: var(--text2); margin: 3px 0 6px; line-height: 1.45; }
+.setup-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.setup-cmd { display: flex; gap: 6px; align-items: center; max-width: 100%; }
+.setup-cmd code { font-family: var(--mono); font-size: 0.78rem; background: var(--bg3); border: 1px solid var(--border);
+  border-radius: 4px; padding: 3px 6px; overflow-x: auto; white-space: nowrap; max-width: 100%; }
 .mono       { font-family: var(--mono); }
 .page-title { font-size: 1.2rem; font-weight: 700; margin-bottom: 3px; }
 .page-sub   { font-size: 0.85rem; color: var(--text2); margin-bottom: 14px; }
@@ -790,6 +807,7 @@ pre.codeblock { background: var(--bg3); padding: 12px; border-radius: 4px; font-
     </div>
 
     <div id="dash-secret-warn"></div>
+    <div id="dash-setup-checklist"></div>
 
     <div class="stat-grid" style="margin-bottom:20px">
       <div class="stat-box"><div class="stat-label">Asterisk</div><div class="stat-value" id="s-ast">...</div></div>
@@ -3847,6 +3865,87 @@ function setStat(id, val, cls) {
 }
 
 /* ── Dashboard ──────────────────────────────────────────────────────────── */
+/* Getting Started checklist: what a new install still needs (see
+   setup_checklist() in app.py). Owner/Superuser only. */
+async function loadSetupChecklist() {
+  var el = document.getElementById('dash-setup-checklist');
+  if (!el) return;
+  var r = await api('/api/setup/checklist');
+  if (!r.ok) { el.innerHTML = ''; return; }
+  renderSetupChecklist(r.data);
+}
+
+function renderSetupChecklist(d) {
+  var el = document.getElementById('dash-setup-checklist');
+  var reqLeft = d.required_total - d.required_done;
+  var summary = 'Required: ' + d.required_done + ' of ' + d.required_total + ' done &middot; '
+              + 'All steps: ' + d.done + ' of ' + d.total;
+  if (d.hidden) {
+    if (reqLeft === 0 && d.done === d.total) { el.innerHTML = ''; return; }
+    el.innerHTML = '<div class="alert ' + (reqLeft ? 'alert-warn' : 'alert-info') + '">'
+      + '<strong>Getting Started:</strong> ' + summary + '. '
+      + '<a href="javascript:void(0)" onclick="setSetupChecklistHidden(false)" '
+      + 'style="color:inherit;text-decoration:underline">Show checklist</a></div>';
+    return;
+  }
+  var LEVEL = {required: ['Required', 'badge-warn'], recommended: ['Recommended', 'badge-unk'],
+               optional: ['Optional', 'badge-unk']};
+  var rows = d.items.map(function(it) {
+    var lv = LEVEL[it.level] || ['', 'badge-unk'];
+    var actions = (it.actions || []).map(function(a) {
+      if (a.kind === 'page')
+        return '<button class="btn btn-sm" type="button" onclick="showPage(' + jsArg(a.page) + ')">'
+          + esc(a.label) + '</button>';
+      if (a.kind === 'link')
+        return '<a class="btn btn-sm" href="' + esc(a.url) + '" target="_blank" rel="noopener">'
+          + esc(a.label) + ' &#8599;</a>';
+      if (a.kind === 'command')
+        return '<span class="setup-cmd"><code>' + esc(a.command) + '</code>'
+          + '<button class="btn btn-sm" type="button" onclick="setupCopy(this)">Copy</button></span>';
+      return '';
+    }).join('');
+    return '<li class="setup-item ' + (it.done ? 'done' : 'todo') + ' ' + esc(it.level) + '">'
+      + '<div class="setup-mark">' + (it.done ? '&#10003;' : '') + '</div>'
+      + '<div class="setup-main">'
+      +   '<div class="setup-title">' + esc(it.title)
+      +     (it.done ? '' : ' <span class="badge ' + lv[1] + '">' + lv[0] + '</span>') + '</div>'
+      +   '<div class="setup-detail">' + esc(it.detail) + '</div>'
+      +   (actions ? '<div class="setup-actions">' + actions + '</div>' : '')
+      + '</div></li>';
+  }).join('');
+  var intro = reqLeft
+    ? 'A few steps remain before this node is fully set up. Required steps first; the optional ones add features you may not need.'
+    : 'The required steps are done. The rest are optional features you can add any time.';
+  el.innerHTML = '<div class="card"><div class="card-header"><h2>Getting Started</h2>'
+    + '<span class="muted">' + summary + '</span>'
+    + '<span><button class="btn btn-sm" type="button" onclick="loadSetupChecklist()">Check again</button> '
+    + '<button class="btn btn-sm" type="button" onclick="setSetupChecklistHidden(true)">Hide</button></span></div>'
+    + '<div class="card-body"><p class="muted" style="margin:0 0 12px">' + intro + '</p>'
+    + '<ul class="setup-list">' + rows + '</ul></div></div>';
+}
+
+async function setSetupChecklistHidden(hidden) {
+  await api('/api/setup/checklist', {method: 'POST', headers: {'Content-Type': 'application/json'},
+                                     body: JSON.stringify({hidden: hidden})});
+  loadSetupChecklist();
+}
+
+/* Copy the command next to the button. navigator.clipboard needs HTTPS, which
+   a new install usually doesn't have yet, so fall back to selecting the text. */
+function setupCopy(btn) {
+  var code = btn.previousElementSibling;
+  var text = code.textContent;
+  function done() { var t = btn.textContent; btn.textContent = 'Copied'; setTimeout(function() { btn.textContent = t; }, 1500); }
+  function fallback() {
+    var range = document.createRange(); range.selectNodeContents(code);
+    var sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(range);
+    try { if (document.execCommand('copy')) { done(); return; } } catch (e) {}
+    btn.textContent = 'Selected: press Ctrl+C';
+  }
+  if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, fallback);
+  else fallback();
+}
+
 async function refreshDashboard() {
   log('Fetching system info...', 'DEBUG');
   document.getElementById('dash-ts').textContent = 'refreshing...';
@@ -3886,6 +3985,7 @@ async function refreshDashboard() {
     ? '<div class="alert alert-warn">Still using the default SECRET_KEY. '
       + '<a href="javascript:void(0)" onclick="showPage(\'settings\')" style="color:inherit;text-decoration:underline">Change it in Settings</a>.</div>'
     : '';
+  if (isSuperForWarn) loadSetupChecklist();
 
   log('Asterisk=' + (d.asterisk_active ? 'running' : 'stopped')
     + ' | ASL=' + d.asl_version
