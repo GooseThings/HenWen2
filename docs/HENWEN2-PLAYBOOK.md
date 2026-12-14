@@ -6,8 +6,8 @@ was met live on 2026-11-10 (three accounts at once, details below). Listeners
 show as Connected Nodes (PR #8) with a keyed light, and admins can disconnect
 them (PR #10). Next: classify listeners by live call (see "Next action"), then
 Phase 4.
-**Repo:** `GooseThings/HenWen2`, forked from `GooseThings/HenWen` at `c875598`
-(full history preserved; `henwen1` remote is fetch-only).
+**Repo:** `GooseThings/HenWen2`, copied from `GooseThings/HenWen` at `c875598`
+(full history preserved). The 1.x repo is archived and 2.0 does not depend on it.
 
 ## Where things stand, and the next action
 
