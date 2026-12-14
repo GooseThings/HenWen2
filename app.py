@@ -6012,6 +6012,50 @@ def get_schedule_stanza_usage(content):
     return get_referenced_stanza_usage(content, "scheduler", "schedule")
 
 
+# rpt.conf pulls in more files with `#tryinclude "custom/rpt/*.conf"` (ASL3's
+# stock layout; asl3-menu's hardware templates such as AllScan-UCI live
+# there). Asterisk reads them; this parser doesn't. A node using one of those
+# templates, e.g. [643930](node-main,allscan-uci), used to log a WARN on every
+# settings read saying the template didn't exist. None of the keys HenWen reads
+# through templates (totime, rxchannel, context, macro/scheduler names) are
+# set by any stock included template, so the fix is to tell "defined in an
+# included file" apart from "really missing", not to parse includes: saves go
+# through this same reader and must keep writing only to rpt.conf itself.
+# One level of includes only, relative to rpt.conf's directory, as Asterisk
+# resolves them (its config dir).
+_CONF_INCLUDE_RE  = re.compile(r'^[ \t]*#(?:try)?include[ \t]+"?([^"\s]+)"?', re.M)
+_CONF_STANZA_RE   = re.compile(r'^[ \t]*\[([^\]\s]+)\]', re.M)
+_INCLUDED_STANZAS_TTL = 60
+_included_stanzas_cache = {}           # hash(content) -> (time, {name: path})
+_included_template_noted = set()       # (stanza, template) already logged
+
+
+def _included_stanza_names(content):
+    """{stanza name: file} for every stanza defined in a file that content
+    #include/#tryinclude's. Cached for _INCLUDED_STANZAS_TTL seconds, since
+    parse_stanza_settings() asks on every read of an affected node."""
+    key = hash(content)
+    hit = _included_stanzas_cache.get(key)
+    now = time.time()
+    if hit and now - hit[0] < _INCLUDED_STANZAS_TTL:
+        return hit[1]
+    base  = os.path.dirname(RPT_CONF_PATH) or "."
+    names = {}
+    for pattern in _CONF_INCLUDE_RE.findall(content):
+        path = pattern if os.path.isabs(pattern) else os.path.join(base, pattern)
+        for f in sorted(glob.glob(path)):
+            try:
+                with open(f, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            for name in _CONF_STANZA_RE.findall(text):
+                names.setdefault(name, f)
+    _included_stanzas_cache.clear()     # only the current rpt.conf matters
+    _included_stanzas_cache[key] = (now, names)
+    return names
+
+
 def parse_stanza_settings(content, stanza_name):
     """
     Parse key=value pairs from a specific named stanza in rpt.conf.
@@ -6045,16 +6089,23 @@ def parse_stanza_settings(content, stanza_name):
     # here ("node-main,allscan-uci" as one literal name) never matches any
     # real stanza, so multi-template stanzas silently inherited nothing at
     # all — this is what was hiding [node-main]'s settings for nodes using
-    # more than one template. Templates that don't actually exist in the
-    # file (e.g. allscan-uci, referenced but never defined) are skipped —
-    # Asterisk does the same: nothing to inherit from a missing template.
+    # more than one template. A template that isn't in rpt.conf itself is
+    # skipped. If it's defined in an included file (allscan-uci, from
+    # custom/rpt/AllScan-UCI.conf), Asterisk does inherit it and only this
+    # parser can't see it: noted once at DEBUG. Truly missing ones still WARN.
     effective = {}
     tmpl_field = target.get("template") or ""
     for tmpl_name in (t.strip() for t in tmpl_field.split(",")):
         if not tmpl_name:
             continue
         if tmpl_name not in stanzas:
-            log("WARN", f"[CONF] [{stanza_name}] references template [{tmpl_name}] which doesn't exist in rpt.conf — skipping")
+            included_in = _included_stanza_names(content).get(tmpl_name)
+            if included_in is None:
+                log("WARN", f"[CONF] [{stanza_name}] references template [{tmpl_name}] which doesn't exist in rpt.conf — skipping")
+            elif (stanza_name, tmpl_name) not in _included_template_noted:
+                _included_template_noted.add((stanza_name, tmpl_name))
+                log("DEBUG", f"[CONF] [{stanza_name}] template [{tmpl_name}] is defined in "
+                             f"{included_in}, an included file HenWen doesn't read — skipping")
             continue
         tmpl_settings = _parse_kv_lines(stanzas[tmpl_name]["lines"])
         for k, v in tmpl_settings.items():
