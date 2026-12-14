@@ -214,3 +214,79 @@ def test_ensure_loopback_nodes_entry_copies_local_iax_port():
 
 def test_ensure_loopback_nodes_entry_no_nodes_stanza_is_noop():
     assert app.ensure_loopback_nodes_entry("[general]\nx=1\n", "1998") == "[general]\nx=1\n"
+
+
+# ── Templates defined in an included file ─────────────────────────────────
+#
+# ASL3's rpt.conf ends with `#tryinclude "custom/rpt/*.conf"`, and asl3-menu's
+# hardware templates (AllScan-UCI, SHARI, ...) live there. Asterisk reads
+# them; this parser doesn't. A node using one used to WARN on every read.
+
+INCLUDING_CONF = """\
+[node-main](!)
+duplex = 2
+
+#tryinclude "custom/rpt/*.conf"
+;#include "custom/commented-out.conf"
+
+[1000](node-main,allscan-uci)
+totime = 300000
+
+[2000](node-main,nowhere)
+"""
+
+ALLSCAN_CONF = """\
+;MENU:allscan-uci:node,functions,duplex=3,rxchannel=SimpleUSB:*AllScan* UCI
+[allscan-uci](!)
+duplex = 3
+[functions-allscan-uci](!)
+921 = cop,21
+"""
+
+
+@pytest.fixture()
+def conf_dir(tmp_path, monkeypatch):
+    (tmp_path / "custom" / "rpt").mkdir(parents=True)
+    (tmp_path / "custom" / "rpt" / "AllScan-UCI.conf").write_text(ALLSCAN_CONF)
+    (tmp_path / "custom" / "commented-out.conf").write_text("[ghost](!)\n")
+    monkeypatch.setattr(app, "RPT_CONF_PATH", str(tmp_path / "rpt.conf"))
+    app._included_stanzas_cache.clear()
+    app._included_template_noted.clear()
+    logs = []
+    monkeypatch.setattr(app, "log", lambda level, msg, *a, **k: logs.append((level, msg)))
+    yield tmp_path, logs
+    app._included_stanzas_cache.clear()
+    app._included_template_noted.clear()
+
+
+def test_included_stanza_names_follows_tryinclude_globs(conf_dir):
+    tmp_path, _ = conf_dir
+    names = app._included_stanza_names(INCLUDING_CONF)
+    assert set(names) == {"allscan-uci", "functions-allscan-uci"}
+    assert names["allscan-uci"].endswith("custom/rpt/AllScan-UCI.conf")
+    # a commented-out #include is not followed
+    assert "ghost" not in names
+
+
+def test_template_from_included_file_is_noted_once_at_debug(conf_dir):
+    _, logs = conf_dir
+    for _ in range(3):
+        settings = app.parse_stanza_settings(INCLUDING_CONF, "1000")
+    conf_lines = [(lvl, m) for lvl, m in logs if "allscan-uci" in m]
+    assert [lvl for lvl, _ in conf_lines] == ["DEBUG"]
+    assert "AllScan-UCI.conf" in conf_lines[0][1]
+    # behaviour is unchanged: own and node-main settings, nothing from the include
+    assert settings["totime"]["value"] == "300000"
+    assert settings["duplex"] == {**settings["duplex"], "value": "2", "source": "node-main"}
+
+
+def test_truly_missing_template_still_warns_every_time(conf_dir):
+    _, logs = conf_dir
+    for _ in range(2):
+        app.parse_stanza_settings(INCLUDING_CONF, "2000")
+    warns = [m for lvl, m in logs if lvl == "WARN" and "[nowhere]" in m]
+    assert len(warns) == 2
+
+
+def test_no_includes_means_nothing_is_read(conf_dir):
+    assert app._included_stanza_names("[node-main](!)\nduplex = 2\n") == {}
