@@ -845,6 +845,34 @@ _db_ready = False   # flips True after the schema/migrations run once
 _db_local = threading.local()
 
 
+
+def _db_end_unit(where):
+    """Roll back a transaction left open on this thread's connection.
+
+    get_db() keeps one connection per thread for the life of the process
+    (gthread request threads and every background loop reuse theirs). Python's
+    sqlite3 opens a transaction implicitly on the first write and holds it
+    until commit(). So a request or loop iteration that wrote and then raised
+    before committing left that transaction open: it held SQLite's write lock
+    (every other writer waits up to the 10s busy timeout, then fails with
+    "database is locked"), and the *next* unrelated commit() on that thread
+    silently committed the half-finished write.
+
+    Called at unit-of-work boundaries, where nothing should be mid-transaction:
+    after every request (teardown_request) and at the top of each background
+    loop iteration. Never opens a connection of its own."""
+    conn = getattr(_db_local, 'conn', None)
+    if conn is None or not conn.in_transaction:
+        return False
+    try:
+        conn.rollback()
+    except Exception as e:
+        log("WARN", f"[DB] {where} left a transaction open and rollback failed: {e}")
+        return False
+    log("WARN", f"[DB] {where} left a transaction open; rolled it back")
+    return True
+
+
 def get_db():
     conn = getattr(_db_local, 'conn', None)
     if conn is not None:
@@ -2017,6 +2045,13 @@ def check_auth():
         return redirect(url_for('status_board'))
 
     return None
+
+
+@app.teardown_request
+def _db_rollback_open_transaction(exc):
+    # See _db_end_unit(). Streaming routes use stream_with_context, so this
+    # runs after their generator finishes, not when the view returns.
+    _db_end_unit(f"request {request.method} {request.path}")
 
 
 @app.after_request
@@ -3348,6 +3383,7 @@ def _poll_loop():
     log("INFO", f"[AMI-POLL] Background poller started (interval={POLL_INTERVAL}s)")
     _fail_streak = 0   # consecutive failed cycles; drives the backoff at the bottom
     while True:
+        _db_end_unit("AMI poll loop")
         _cycle_start = time.time()
         _cycle_failed = False
         try:
@@ -3797,6 +3833,7 @@ def _favstats_poll_loop():
     global _favstats_backoff_level, _favstats_rotation_sec
     log("INFO", f"[FAVSTATS-POLL] Background poller started (interval={FAVORITES_POLL_INTERVAL}s)")
     while True:
+        _db_end_unit("favstats poller")
         any_success = False
         any_429     = False
         retry_after = 0.0
@@ -4763,6 +4800,7 @@ def _geocode_nonblocking(location: str):
 
 def _geocode_worker_loop():
     while True:
+        _db_end_unit("geocode worker")
         loc = None
         with _geocode_queue_lock:
             if _geocode_queue:
@@ -4857,6 +4895,7 @@ def _global_activity_poll_loop():
     time.sleep(30)   # short startup delay
     backoff = 0
     while True:
+        _db_end_unit("global activity poller")
         try:
             nodes = _fetch_keyed_nodes()
             # Geocode locations to lat/lon (cached — only new locations hit Nominatim)
@@ -4979,6 +5018,7 @@ def _aprs_poll_loop():
         # drops on its own would only pick up an edit on the next HenWen
         # restart, which is an acceptable, documented trade-off for a
         # display-only feature.
+        _db_end_unit("APRS poller")
         callsign = (get_setting('aprs_is_callsign', '') or '').strip().upper()
         if not callsign or not APRS_CALLSIGN_RE.match(callsign):
             time.sleep(60)
@@ -5073,6 +5113,16 @@ def _remember_meshtastic_node_name(nodeinfo):
         db.commit()
     except Exception as e:
         log("WARN", f"[MESHTASTIC] Failed to persist node name (not fatal): {e}")
+
+
+def _meshtastic_handle_message(psk, msg):
+    """paho-mqtt's entry point. Messages arrive on paho's own network thread
+    (loop_start()), which has its own cached DB connection that the poll
+    loop's _db_end_unit() can't reach, so each message is its own unit."""
+    try:
+        _meshtastic_on_message(psk, msg)
+    finally:
+        _db_end_unit("Meshtastic message")
 
 
 def _meshtastic_on_message(psk, msg):
@@ -5178,6 +5228,7 @@ def _meshtastic_discord_relay_post(webhook_url, display_name, text):
 
 def _meshtastic_discord_relay_worker():
     while True:
+        _db_end_unit("Meshtastic Discord relay")
         display_name, text = _meshtastic_discord_relay_queue.get()
         try:
             cfg = _get_meshtastic_discord_relay_config()
@@ -5204,6 +5255,7 @@ def _meshtastic_poll_loop():
         # as _aprs_poll_loop() re-reading its callsign: these are Manager
         # settings an owner can save at any time, not env vars fixed at
         # process start.
+        _db_end_unit("Meshtastic poller")
         cfg = _get_meshtastic_config() or MESHTASTIC_CONFIG_DEFAULTS
         root_topic = (cfg.get("root_topic") or "").strip().lstrip("/")
         channel_name = (cfg.get("channel_name") or "").strip()
@@ -5215,7 +5267,7 @@ def _meshtastic_poll_loop():
         topic = f"{root_topic}/2/e/{channel_name}/#"
         client = mqtt_client.Client()
         client.username_pw_set(MESHTASTIC_MQTT_USERNAME, MESHTASTIC_MQTT_PASSWORD)
-        client.on_message = lambda c, u, msg, _psk=psk: _meshtastic_on_message(_psk, msg)
+        client.on_message = lambda c, u, msg, _psk=psk: _meshtastic_handle_message(_psk, msg)
         disconnected = threading.Event()
         client.on_disconnect = lambda c, u, rc: disconnected.set()
         # Subscribe from on_connect rather than once, inline, before
@@ -12959,6 +13011,7 @@ def _discord_relay_post(webhook_url, username, message):
 
 def _discord_relay_worker():
     while True:
+        _db_end_unit("Discord relay")
         username, message = _discord_relay_queue.get()
         try:
             cfg = _get_discord_relay_config()
@@ -13000,6 +13053,16 @@ _irc_relay_queue = _queue_mod.Queue(maxsize=50)
 # guards both the swap in _irc_relay_loop() and every read.
 _irc_relay_client_ref = {"client": None}
 _irc_relay_lock = threading.Lock()
+
+
+def _irc_relay_handle_message(nick, text):
+    """IRCClient.read_loop()'s callback. read_loop() blocks for the whole
+    connection, so the reconnect loop's _db_end_unit() only runs between
+    connections; each inbound message is its own unit instead."""
+    try:
+        _irc_relay_on_message(nick, text)
+    finally:
+        _db_end_unit("IRC message")
 
 
 def _irc_relay_on_message(nick, text):
@@ -13056,6 +13119,7 @@ def _irc_relay_loop():
     connect()/join() failure would."""
     backoff = 0
     while True:
+        _db_end_unit("IRC relay")
         cfg = _get_irc_relay_config() or IRC_RELAY_CONFIG_DEFAULTS
         if not (cfg.get("enabled") and cfg.get("host") and cfg.get("channel") and cfg.get("nick")):
             time.sleep(60)
@@ -13083,7 +13147,7 @@ def _irc_relay_loop():
                 _irc_relay_client_ref["client"] = client
             log("INFO", f"[IRC-RELAY] Connected to {cfg['host']}:{cfg['port']} "
                         f"as {cfg['nick']}, joined {cfg['channel']}")
-            client.read_loop(on_message=_irc_relay_on_message)  # blocks until disconnect
+            client.read_loop(on_message=_irc_relay_handle_message)  # blocks until disconnect
         except Exception as e:
             backoff = min(backoff + 1, 6)
             sleep_s = min(30 * (2 ** backoff), 900)
@@ -13289,6 +13353,7 @@ def _chat_janitor_sweep(db, now):
 
 def _chat_janitor_loop():
     while True:
+        _db_end_unit("chat janitor")
         time.sleep(300)
         try:
             # datetime.now(timezone.utc), not the naive datetime.now() this
@@ -13314,6 +13379,7 @@ def _recording_janitor_loop():
     logic lives in recording.py as pure functions so it's unit-testable
     without a DB or filesystem."""
     while True:
+        _db_end_unit("recording janitor")
         time.sleep(300)
         try:
             cfg = _recording_cfg()
@@ -13835,6 +13901,7 @@ def _asl_update_poll_loop():
     log("INFO", "[ASL-UPDATE] Weekly Asterisk package check started")
     time.sleep(90)
     while True:
+        _db_end_unit("Asterisk update poller")
         last = _asl_load_state().get("checked_at") or 0
         wait = last + ASL_UPDATE_POLL_INTERVAL - time.time()
         if last and wait > 0:
@@ -15354,6 +15421,7 @@ def _run_due_announcements():
 def _announce_loop():
     log("INFO", "[ANNOUNCE] Scheduler started (30s interval)")
     while True:
+        _db_end_unit("announcer")
         time.sleep(30)
         try:
             _run_due_announcements()
@@ -17387,6 +17455,7 @@ def _sip_keyed_event_loop(stop=None):
     that is down for a package upgrade doesn't fill the journal."""
     delay, down_since = SIP_KEYED_RETRY_SEC, None
     while not (stop and stop.is_set()):
+        _db_end_unit("SIP keyed monitor")
         ami = None
         try:
             # Nothing to watch until some account has a SIP identity; checked
@@ -18698,6 +18767,7 @@ DVSWITCH_STATUS_POLL_SEC = 30
 def start_dvswitch_status_poller():
     def _loop():
         while True:
+            _db_end_unit("DVSwitch status poller")
             try:
                 # Polls all three units regardless of which one the current
                 # config actually needs -- cheap (one systemctl call) and lets
@@ -18905,6 +18975,7 @@ def start_dvswitch_caller_poller():
             offset = 0
         state = {"pending": None}
         while True:
+            _db_end_unit("DVSwitch caller poller")
             try:
                 new_data = ""
                 if os.path.isfile(DVSWITCH_STFU_LOG_PATH):
@@ -19356,6 +19427,7 @@ def _stream_relay_loop():
         # dead-target/dead-relay cases below already handle, but the
         # entire relay going silent forever with nothing to restart it
         # short of a full service restart.
+        _db_end_unit("stream relay")
         try:
             cfg = _get_stream_relay_config()
             node = (cfg or {}).get('target_node', '')
@@ -19692,6 +19764,7 @@ def _nws_alert_poll_loop():
     global _nws_backoff_level
     log("INFO", f"[NWS-POLL] Background poller started (interval={_NWS_POLL_INTERVAL}s)")
     while True:
+        _db_end_unit("NWS alert poller")
         success = False
         try:
             cfg = _get_nws_alert_config()
@@ -20200,6 +20273,7 @@ def _run_connectors():
 def _connector_loop():
     log("INFO", "[CONNECTOR] Scheduler started (15s interval)")
     while True:
+        _db_end_unit("Smart Connector")
         time.sleep(15)
         try:
             _run_connectors()
@@ -20900,6 +20974,7 @@ def _run_id_monitors():
 def _id_monitor_loop():
     log("INFO", "[ID] Monitor started (2s interval)")
     while True:
+        _db_end_unit("ID monitor")
         time.sleep(2)
         try:
             _run_id_monitors()
