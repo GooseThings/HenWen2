@@ -263,6 +263,16 @@ function esc(s) {
     .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
+/* Value for a quoted argument inside an inline on*="" handler built as an
+   HTML string. esc() alone is NOT enough there: the HTML parser decodes
+   &#39; back to ' before the handler's JS runs, so an esc()'d value can
+   still close the JS string. JSON.stringify makes a valid JS string literal,
+   then esc() makes that safe inside the double-quoted attribute. Use it in
+   place of the quotes: onclick="f(' + jsArg(x) + ')". */
+function jsArg(v) {
+  return esc(JSON.stringify(v == null ? '' : String(v)));
+}
+
 var _csrfToken = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
 function apiFetch(url, opts) {
   opts = opts || {};
@@ -475,7 +485,7 @@ async function refreshBoard() {
           } else if (window._restrictDisconnect && !isAdmin) {
             actionHtml = '<span class="msg">Your account cannot disconnect nodes.</span>';
           } else {
-            actionHtml = '<button id="' + esc(discId) + '" class="danger" onclick="doDisconnect(\'' + esc(n.node) + '\',\'' + esc(c.node) + '\',this)">Disconnect ' + esc(c.node) + '</button>';
+            actionHtml = '<button id="' + esc(discId) + '" class="danger" onclick="doDisconnect(' + jsArg(n.node) + ',' + jsArg(c.node) + ',this)">Disconnect ' + esc(c.node) + '</button>';
           }
 
           return '<li>' +
@@ -631,7 +641,7 @@ async function loadFavorites() {
     var favId  = 'favconn-' + f.node;
     var actions = isConn
       ? '<span class="msg">Already connected</span>'
-      : '<button id="' + esc(favId) + '" onclick="favConnectClick(\'' + esc(local) + '\',\'' + esc(f.node) + '\',this)">Connect</button>';
+      : '<button id="' + esc(favId) + '" onclick="favConnectClick(' + jsArg(local) + ',' + jsArg(f.node) + ',this)">Connect</button>';
     return '<li><span><strong>' + esc(f.node) + (name ? ' — ' + esc(name) : '') + '</strong>' +
       (f.location ? '<br><span class="meta">' + esc(f.location) + '</span>' : '') + '</span>' +
       actions + '</li>';

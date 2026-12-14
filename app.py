@@ -7686,8 +7686,19 @@ def api_users_update(uid):
         su_count = db.execute("SELECT COUNT(*) FROM users WHERE role='superuser'").fetchone()[0]
         if su_count <= 1:
             return jsonify({"error": "Cannot change the last superuser account."}), 400
+    # Same for the last owner. Owner-only settings (Stream Relay, Guest
+    # Listening, Asterisk Updates, ...) have no other way back in, and no
+    # role below owner may grant it. Worse, with no owner and no superuser
+    # left, is_auth_configured() goes false and /login offers first-run
+    # "Create Account" -- as owner -- to any visitor. A fresh install has
+    # exactly one owner and nothing else, so one self-demotion did that.
+    if user["role"] == "owner" and new_role != "owner":
+        owner_count = db.execute("SELECT COUNT(*) FROM users WHERE role='owner'").fetchone()[0]
+        if owner_count <= 1:
+            return jsonify({"error": "Cannot change the last owner account."}), 400
     updates = []
     params  = []
+    epoch_bumped = False
     # SIP identity bookkeeping: which endpoints to hang up after the commit
     # (an old identity being revoked) and whether the generated files need
     # re-rendering at all.
@@ -7702,6 +7713,14 @@ def api_users_update(uid):
         if new_role not in ("owner", "superuser", "admin", "user"):
             return jsonify({"error": "Role must be owner, superuser, admin, or user"}), 400
         updates.append("role=?"); params.append(new_role)
+        if new_role != user["role"]:
+            # Every permission check reads the role from the session cookie,
+            # so without this a demoted account keeps its old powers in any
+            # session already open until it logs out. Bumping the epoch
+            # makes check_auth() end those sessions (same mechanism as a
+            # password change).
+            updates.append("password_epoch=password_epoch+1")
+            epoch_bumped = True
     if "password" in data:
         pw = data["password"]
         pw_error = _validate_new_password(pw)
@@ -7713,7 +7732,9 @@ def api_users_update(uid):
         # purposes: it must invalidate any already-open session for this
         # account (see check_auth()'s epoch check), and the account holder
         # has just been re-authenticated-by-proxy via the admin who set it.
-        updates.append("password_epoch=password_epoch+1")
+        if not epoch_bumped:
+            updates.append("password_epoch=password_epoch+1")
+            epoch_bumped = True
         updates.append("failed_login_count=0"); updates.append("locked_until=NULL")
         # The SIP secret rides along with the password (playbook: "secret
         # rotates on password change"): a password change is the one signal
@@ -7816,6 +7837,13 @@ def api_users_update(uid):
                                      "another account."}), 409
         raise
     log("INFO", f"[USERS] Updated user id={uid}: {', '.join(k for k in data if k != 'password')}")
+    if epoch_bumped and session.get("user_id") == uid:
+        # Editing your own account: keep this session, now on the new
+        # role/epoch, rather than logging out the person making the change
+        # (same courtesy api_change_password() extends).
+        fresh = db.execute("SELECT role, password_epoch FROM users WHERE id=?", (uid,)).fetchone()
+        session["role"] = fresh["role"]
+        session["password_epoch"] = fresh["password_epoch"]
     prov = None
     if sip_changed:
         prov = sip_provision_accounts(f"updated {user['username']}")
@@ -7841,6 +7869,10 @@ def api_users_delete(uid):
         su_count = db.execute("SELECT COUNT(*) FROM users WHERE role='superuser'").fetchone()[0]
         if su_count <= 1:
             return jsonify({"error": "Cannot delete the last superuser account."}), 400
+    if user["role"] == "owner":
+        owner_count = db.execute("SELECT COUNT(*) FROM users WHERE role='owner'").fetchone()[0]
+        if owner_count <= 1:
+            return jsonify({"error": "Cannot delete the last owner account."}), 400
     db.execute("DELETE FROM users WHERE id=?", (uid,))
     db.commit()
     log("INFO", f"[USERS] Deleted user '{user['username']}' (id={uid})")
@@ -8253,8 +8285,11 @@ def _validate_net_fields(data, existing=None):
 
     if "node" in data or not partial:
         node = str(data.get("node", "")).strip()
-        if len(node) > 50:
-            return None, "Node must be 50 characters or fewer"
+        # Blank (no node) or a node number: private, AllStar or EchoLink
+        # (3xxxxxx). The kiosk renders it into a Connect button's handler,
+        # so free text here was a stored-XSS vector on the public board.
+        if node and not re.match(r'^\d{1,7}$', node):
+            return None, "Node must be a node number (digits only) or blank"
         fields["node"] = node
 
     if "notes" in data or not partial:

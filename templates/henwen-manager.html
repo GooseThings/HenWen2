@@ -3715,6 +3715,16 @@ function esc(s) {
     .replace(/'/g,'&#39;');
 }
 
+/* Value for a quoted argument inside an inline on*="" handler built as an
+   HTML string. esc() alone is NOT enough there: the HTML parser decodes
+   &#39; back to ' before the handler's JS runs, so an esc()'d value can
+   still close the JS string. JSON.stringify makes a valid JS string literal,
+   then esc() makes that safe inside the double-quoted attribute. Use it in
+   place of the quotes: onclick="f(' + jsArg(x) + ')". */
+function jsArg(v) {
+  return esc(JSON.stringify(v == null ? '' : String(v)));
+}
+
 var _csrfToken = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
 function apiFetch(url, opts) {
   opts = opts || {};
@@ -4017,7 +4027,7 @@ function buildValueInput(key, value, meta) {
   var phAttr   = meta.placeholder ? ' placeholder="' + esc(meta.placeholder) + '"' : '';
   var common   = 'class="val-input"'
                + reqAttr
-               + ' onchange="markChange(\'' + esc(key) + '\',this)"';
+               + ' onchange="markChange(' + jsArg(key) + ',this)"';
 
   if (meta.type === 'enum' && meta.options) {
     var hasCurrent = meta.options.some(function(o) { return o.value === value; });
@@ -4061,7 +4071,7 @@ function makeToggleRow(key, value, commented, desc, meta) {
     + '<div style="display:flex;align-items:center;gap:12px;flex-shrink:0">'
     + buildValueInput(key, value, meta)
     + '<label class="switch">'
-    + '<input type="checkbox" ' + checked + ' onchange="markToggle(\'' + esc(key) + '\',this)">'
+    + '<input type="checkbox" ' + checked + ' onchange="markToggle(' + jsArg(key) + ',this)">'
     + '<span class="slider"></span>'
     + '</label>'
     + '</div></div>';
@@ -4256,7 +4266,7 @@ async function loadListEditor(kind, name, contentElId, usedByElId, apiPrefix) {
     + '<div class="form-group"><label class="form-label">' + esc(valueLabel) + '</label>'
     + '<input type="text" id="new-' + esc(kind) + '-val-' + esc(name) + '" placeholder="' + esc(valuePlaceholder) + '"></div>'
     + '</div>'
-    + '<button class="btn btn-success btn-sm" onclick="addListEntry(\'' + esc(kind) + '\',\'' + esc(name) + '\')">Add Entry</button>'
+    + '<button class="btn btn-success btn-sm" onclick="addListEntry(' + jsArg(kind) + ',' + jsArg(name) + ')">Add Entry</button>'
     + '<div class="muted" id="list-add-msg-' + esc(kind) + '-' + esc(name) + '" style="margin-top:8px"></div>'
     + '</div></div>';
 
@@ -4633,8 +4643,8 @@ async function nwsDetectZone() {
     document.getElementById('nws-zone-area').value = r.data.area_name;
     if (r.data.warning) {
       st.innerHTML = esc(r.data.warning) +
-        (r.data.suggested_state ? ' <button type="button" class="btn btn-sm" style="margin-left:6px" onclick="nwsUseSuggestedState(\'' +
-          esc(r.data.suggested_state) + '\')">Use Statewide instead</button>' : '');
+        (r.data.suggested_state ? ' <button type="button" class="btn btn-sm" style="margin-left:6px" onclick="nwsUseSuggestedState(' +
+          jsArg(r.data.suggested_state) + ')">Use Statewide instead</button>' : '');
       st.style.color = 'var(--warn)';
     } else {
       st.textContent = 'Detected from node location "' + r.data.location + '".';
@@ -4834,8 +4844,8 @@ async function renderNodeLockoutCard() {
       : '<span class="muted">Unlocked</span>';
     var actionHtml = isOwner
       ? (n.locked
-          ? '<button class="btn btn-sm" onclick="toggleNodeLockout(\'' + esc(n.node) + '\', false, this)">Unlock</button>'
-          : '<button class="btn btn-sm btn-danger" onclick="toggleNodeLockout(\'' + esc(n.node) + '\', true, this)">Lock</button>')
+          ? '<button class="btn btn-sm" onclick="toggleNodeLockout(' + jsArg(n.node) + ', false, this)">Unlock</button>'
+          : '<button class="btn btn-sm btn-danger" onclick="toggleNodeLockout(' + jsArg(n.node) + ', true, this)">Lock</button>')
       : '<span class="muted" style="font-size:0.78rem">Owner only</span>';
     return '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--border)">' +
       '<div><strong>' + esc(n.node) + '</strong>' + (n.callsign ? ' &mdash; ' + esc(n.callsign) : '') + '</div>' +
@@ -5012,7 +5022,7 @@ async function ncStatus() {
                    + '<td id="nc-keyed-' + esc(n) + '"><span class="badge badge-unk">NOT KEYED</span></td>'
                    + '<td class="muted" id="nc-info-' + esc(n) + '">...</td>'
                    + '<td><button class="btn btn-sm btn-danger" '
-                   + 'onclick="ncDisconnectNode(\'' + esc(n) + '\')">Disconnect</button></td>';
+                   + 'onclick="ncDisconnectNode(' + jsArg(n) + ')">Disconnect</button></td>';
       tbody.appendChild(tr);
 
       // Async fill callsign — only fires once per node per table build
@@ -5243,9 +5253,9 @@ function renderMgrFavorites() {
   tbody.innerHTML = _mgrFavoritesForDisplay().map(function(f) {
     var handle = isCustomSort ? '<span class="fav-drag-handle" title="Drag to reorder">&#9776;</span>' : '';
     var dragAttrs = isCustomSort ?
-      ' draggable="true" ondragstart="mgrFavDragStart(event,\'' + esc(f.node) + '\')"' +
+      ' draggable="true" ondragstart="mgrFavDragStart(event,' + jsArg(f.node) + ')"' +
       ' ondragover="mgrFavDragOver(event)" ondragleave="mgrFavDragLeave(event)"' +
-      ' ondrop="mgrFavDrop(event,\'' + esc(f.node) + '\')" ondragend="mgrFavDragEnd(event)"' : '';
+      ' ondrop="mgrFavDrop(event,' + jsArg(f.node) + ')" ondragend="mgrFavDragEnd(event)"' : '';
     return '<tr' + (isCustomSort ? ' class="fav-draggable"' : '') + dragAttrs + '>'
       + '<td>' + handle + '</td>'
       + '<td class="mono">' + esc(f.node) + '</td>'
@@ -5256,9 +5266,9 @@ function renderMgrFavorites() {
       + '<td id="fav-conn-' + esc(f.node) + '" class="mono"><span class="muted">...</span></td>'
       + '<td id="fav-pct-' + esc(f.node) + '" class="mono"><span class="muted">...</span></td>'
       + '<td><div class="btn-row">'
-      + '<button class="btn btn-sm btn-primary" onclick="favConnect(\'' + esc(f.node) + '\')">Connect</button>'
-      + '<button class="btn btn-sm" onclick="favFill(\'' + esc(f.node) + '\')">Fill</button>'
-      + '<button class="btn btn-sm btn-danger" onclick="deleteFavorite(\'' + esc(f.node) + '\')">Remove</button>'
+      + '<button class="btn btn-sm btn-primary" onclick="favConnect(' + jsArg(f.node) + ')">Connect</button>'
+      + '<button class="btn btn-sm" onclick="favFill(' + jsArg(f.node) + ')">Fill</button>'
+      + '<button class="btn btn-sm btn-danger" onclick="deleteFavorite(' + jsArg(f.node) + ')">Remove</button>'
       + '</div></td>'
       + '</tr>';
   }).join('');
@@ -8762,7 +8772,7 @@ function naListBlock(local, list, n) {
       '<td style="padding:4px 8px 4px 0;font-weight:600">' + esc(e.node) + '</td>' +
       '<td style="padding:4px 8px">' + (who ? esc(who) : '<span class="muted">unknown node</span>') +
         (e.note && e.note !== '-' ? '<div class="muted" style="font-size:0.8rem">' + esc(e.note) + '</div>' : '') + '</td>' +
-      '<td style="padding:4px 0;text-align:right"><button class="btn btn-sm" type="button" onclick="naRemove(\'' + esc(list) + '\',\'' + esc(local) + '\',\'' + esc(e.node) + '\')">Remove</button></td>' +
+      '<td style="padding:4px 0;text-align:right"><button class="btn btn-sm" type="button" onclick="naRemove(' + jsArg(list) + ',' + jsArg(local) + ',' + jsArg(e.node) + ')">Remove</button></td>' +
     '</tr>';
   }).join('') : '<tr><td class="muted" style="padding:4px 0">Empty</td></tr>';
   return '<div style="' + (dim ? 'opacity:0.55' : '') + '">' +
@@ -8771,7 +8781,7 @@ function naListBlock(local, list, n) {
     '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">' +
       '<input type="text" id="na-node-' + key + '" class="val-input" inputmode="numeric" maxlength="7" placeholder="Node #" style="width:7rem" aria-label="Node number to add to the ' + title + '">' +
       '<input type="text" id="na-note-' + key + '" class="val-input" maxlength="80" placeholder="Note (optional)" style="flex:1;min-width:8rem" aria-label="Note">' +
-      '<button class="btn btn-sm btn-primary" type="button" onclick="naAdd(\'' + esc(list) + '\',\'' + esc(local) + '\')">Add</button>' +
+      '<button class="btn btn-sm btn-primary" type="button" onclick="naAdd(' + jsArg(list) + ',' + jsArg(local) + ')">Add</button>' +
     '</div>' +
     '<div id="na-res-' + key + '" style="font-size:0.82rem;margin-top:4px"></div>' +
   '</div>';
@@ -9297,8 +9307,8 @@ async function pwResetLoad() {
       + '<td style="font-weight:600">' + esc(req.username) + '</td>'
       + '<td style="color:var(--text2);font-size:0.82rem">' + esc(when) + '</td>'
       + '<td><div class="btn-row">'
-      + '<button class="btn btn-primary btn-sm" onclick="pwResetApprove(' + req.id + ',\'' + esc(req.username) + '\')">Approve</button>'
-      + '<button class="btn btn-warn btn-sm" onclick="pwResetDeny(' + req.id + ',\'' + esc(req.username) + '\')">Deny</button>'
+      + '<button class="btn btn-primary btn-sm" onclick="pwResetApprove(' + req.id + ',' + jsArg(req.username) + ')">Approve</button>'
+      + '<button class="btn btn-warn btn-sm" onclick="pwResetDeny(' + req.id + ',' + jsArg(req.username) + ')">Deny</button>'
       + '</div></td>'
       + '</tr>';
   }).join('');
@@ -9502,9 +9512,9 @@ async function loadUsers() {
       + '<td>' + timeoutDisplay + '</td>'
       + '<td style="color:var(--text2);font-size:0.82rem">' + created + '</td>'
       + '<td><div class="btn-row">'
-      + '<button class="btn btn-sm" onclick="editUser(' + u.id + ',\'' + esc(u.username) + '\',\'' + esc(u.role) + '\',' + (u.session_idle_timeout === null || u.session_idle_timeout === undefined ? 'null' : u.session_idle_timeout) + ',' + (u.restrict_disconnect ? 'true' : 'false') + ',' + (u.can_record ? 'true' : 'false') + ',' + (u.listen_only ? 'true' : 'false') + ',\'' + esc(u.callsign || '') + '\')">Edit</button>'
-      + (u.totp_enabled ? '<button class="btn btn-sm" onclick="resetUserMfa(' + u.id + ',\'' + esc(u.username) + '\')">Reset 2FA</button>' : '')
-      + '<button class="btn btn-warn btn-sm" onclick="deleteUser(' + u.id + ',\'' + esc(u.username) + '\')">Delete</button>'
+      + '<button class="btn btn-sm" onclick="editUser(' + u.id + ',' + jsArg(u.username) + ',' + jsArg(u.role) + ',' + (u.session_idle_timeout === null || u.session_idle_timeout === undefined ? 'null' : u.session_idle_timeout) + ',' + (u.restrict_disconnect ? 'true' : 'false') + ',' + (u.can_record ? 'true' : 'false') + ',' + (u.listen_only ? 'true' : 'false') + ',' + jsArg(u.callsign || '') + ')">Edit</button>'
+      + (u.totp_enabled ? '<button class="btn btn-sm" onclick="resetUserMfa(' + u.id + ',' + jsArg(u.username) + ')">Reset 2FA</button>' : '')
+      + '<button class="btn btn-warn btn-sm" onclick="deleteUser(' + u.id + ',' + jsArg(u.username) + ')">Delete</button>'
       + '</div></td>'
       + '</tr>';
   }).join('');

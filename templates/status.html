@@ -2430,6 +2430,16 @@ function esc(s) {
     .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
+/* Value for a quoted argument inside an inline on*="" handler built as an
+   HTML string. esc() alone is NOT enough there: the HTML parser decodes
+   &#39; back to ' before the handler's JS runs, so an esc()'d value can
+   still close the JS string. JSON.stringify makes a valid JS string literal,
+   then esc() makes that safe inside the double-quoted attribute. Use it in
+   place of the quotes: onclick="f(' + jsArg(x) + ')". */
+function jsArg(v) {
+  return esc(JSON.stringify(v == null ? '' : String(v)));
+}
+
 /* Manager > Kiosk Settings' "App Logo" choice (server-rendered, same value
    used for the <img class="header-logo"> tag and the favicon <link> above)
    -- kept in sync here so the two other places the header logo's 128px
@@ -3936,10 +3946,10 @@ function updateMap() {
     allPinned.push(p);
     var pinConnBtns = localNode
       ? '<div style="margin-top:6px;display:flex;gap:6px">' +
-          '<button class="sb-btn connect" onclick="sbConnect(\'' +
-            esc(localNode) + '\',\'' + esc(p.node) + '\',this,false,false)">Connect</button>' +
-          '<button class="sb-btn monitor" onclick="sbConnect(\'' +
-            esc(localNode) + '\',\'' + esc(p.node) + '\',this,false,true)">Monitor</button>' +
+          '<button class="sb-btn connect" onclick="sbConnect(' +
+            jsArg(localNode) + ',' + jsArg(p.node) + ',this,false,false)">Connect</button>' +
+          '<button class="sb-btn monitor" onclick="sbConnect(' +
+            jsArg(localNode) + ',' + jsArg(p.node) + ',this,false,true)">Monitor</button>' +
         '</div>'
       : '';
     MAP_WORLD_OFFSETS.forEach(function(off) {
@@ -4237,8 +4247,8 @@ function updateWeatherNetBadge() {
     var label = '<svg class="icon"><use href="#icon-radio-tower"></use></svg> ' + esc(x.net.name) + ' <strong>' + esc(_formatNetTime(x.net.time)) + '</strong>';
     if (x.net.node && localNode) {
       return '<button type="button" class="weather-item net-item-link" title="Connect to node ' +
-        esc(x.net.node) + '" onclick="sbConnect(\'' + esc(localNode) + '\',\'' + esc(x.net.node) +
-        '\',this,false,false)">' + label + '</button>';
+        esc(x.net.node) + '" onclick="sbConnect(' + jsArg(localNode) + ',' + jsArg(x.net.node) +
+        ',this,false,false)">' + label + '</button>';
     }
     return '<span class="weather-item" style="white-space:nowrap">' + label + '</span>';
   }).join('');
@@ -4465,11 +4475,11 @@ function renderAslResults(results, total) {
                   ? window._lastBoardNodes[0].node : '';
   var html = results.map(function(x) {
     var connBtn = localNode
-      ? '<button class="sb-btn connect" onclick="sbConnect(\'' + esc(localNode) + '\',\'' + esc(x.node) +
-        '\',this,false,false)">Connect</button>'
+      ? '<button class="sb-btn connect" onclick="sbConnect(' + jsArg(localNode) + ',' + jsArg(x.node) +
+        ',this,false,false)">Connect</button>'
       : '';
-    var favBtn = '<button class="sb-btn fav" onclick="sbAddFavorite(\'' + esc(x.node) + '\',this,\'' +
-      esc(x.callsign) + '\')" title="Add ' + esc(x.callsign || x.node) + ' to your Favorites list"><svg class="icon"><use href="#icon-star"></use></svg></button>';
+    var favBtn = '<button class="sb-btn fav" onclick="sbAddFavorite(' + jsArg(x.node) + ',this,' +
+      jsArg(x.callsign) + ')" title="Add ' + esc(x.callsign || x.node) + ' to your Favorites list"><svg class="icon"><use href="#icon-star"></use></svg></button>';
     var detail = [x.desc, x.location].filter(Boolean).map(esc).join(' &middot; ');
     return '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;background:var(--bg3);border:1px solid var(--border);border-radius:6px">' +
       '<div style="min-width:0;overflow:hidden">' +
@@ -4498,11 +4508,11 @@ function renderEchoLinkResults(results) {
   box.innerHTML = results.map(function(x) {
     var encoded = '3' + String(x.node).padStart(6, '0');
     var connBtn = localNode
-      ? '<button class="sb-btn connect" onclick="sbConnect(\'' + esc(localNode) + '\',\'' + esc(encoded) +
-        '\',this,false,false)">Connect</button>'
+      ? '<button class="sb-btn connect" onclick="sbConnect(' + jsArg(localNode) + ',' + jsArg(encoded) +
+        ',this,false,false)">Connect</button>'
       : '';
-    var favBtn = '<button class="sb-btn fav" onclick="sbAddFavorite(\'' + esc(encoded) + '\',this,\'' +
-      esc(x.call) + '\')" title="Add ' + esc(x.call) + ' to your Favorites list"><svg class="icon"><use href="#icon-star"></use></svg></button>';
+    var favBtn = '<button class="sb-btn fav" onclick="sbAddFavorite(' + jsArg(encoded) + ',this,' +
+      jsArg(x.call) + ')" title="Add ' + esc(x.call) + ' to your Favorites list"><svg class="icon"><use href="#icon-star"></use></svg></button>';
     return '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;background:var(--bg3);border:1px solid var(--border);border-radius:6px">' +
       '<div style="min-width:0;overflow:hidden">' +
         '<div style="font-size:0.85rem;font-weight:600">' + esc(x.call) +
@@ -5088,13 +5098,13 @@ async function refreshBoard() {
              the tap-to-reset behavior when a press already fired. Pointer
              events throughout, so this works the same for touch and a held
              mouse button. */
-          var ln = esc(c.local_node), rn = esc(c.node);
+          var ln = jsArg(c.local_node), rn = jsArg(c.node);
           if (loggedIn) {
             var pressAttrs = isAdmin
-              ? ' onpointerdown="sbIdleBadgeDown(event,\'' + ln + '\',\'' + rn + '\',this)" onpointerup="sbIdleBadgeUp(this)" onpointerleave="sbIdleBadgeCancel(this)" onpointercancel="sbIdleBadgeCancel(this)" oncontextmenu="return false"'
+              ? ' onpointerdown="sbIdleBadgeDown(event,' + ln + ',' + rn + ',this)" onpointerup="sbIdleBadgeUp(this)" onpointerleave="sbIdleBadgeCancel(this)" onpointercancel="sbIdleBadgeCancel(this)" oncontextmenu="return false"'
               : '';
             idleBadge = '<button class="idle-badge' + (warn ? ' warn' : '') + '"' + pressAttrs +
-              ' onclick="sbIdleBadgeClick(event,\'' + ln + '\',\'' + rn + '\',this)" ' +
+              ' onclick="sbIdleBadgeClick(event,' + ln + ',' + rn + ',this)" ' +
               'title="' + (isAdmin ? 'Tap to reset idle timer — hold to disable auto-disconnect' : 'Tap to reset idle timer') + '">Idle: ' + ts + '</button>';
             /* Tap/long-press has no hover to discover it on a touch device —
                this is the mobile-visible equivalent of the title= tooltip
@@ -5124,8 +5134,8 @@ async function refreshBoard() {
              model exactly (see that comment above), same as the ticking
              "Idle: mm:ss" button case just above this one. */
           idleBadge = isAdmin2
-            ? '<button class="idle-badge off" onclick="sbRestoreIdle(\'' +
-                esc(c.local_node) + '\',\'' + esc(c.node) + '\',this)" ' +
+            ? '<button class="idle-badge off" onclick="sbRestoreIdle(' +
+                jsArg(c.local_node) + ',' + jsArg(c.node) + ',this)" ' +
                 'title="Enable the idle-timeout auto-disconnect for this connection"><svg class="icon"><use href="#icon-clock"></use></svg></button>'
             : '<span class="idle-badge off" title="No timeout — idle-disconnect disabled"><svg class="icon"><use href="#icon-clock"></use></svg></span>';
         } else if (c.permanent === true) {
@@ -5147,8 +5157,8 @@ async function refreshBoard() {
              branch above — see its comment for why this isn't a nested
              .idle-restore-btn inside a wrapping span any more. */
           idleBadge = isAdmin3
-            ? '<button class="idle-badge off" onclick="sbRestoreIdle(\'' +
-                esc(c.local_node) + '\',\'' + esc(c.node) + '\',this)" ' +
+            ? '<button class="idle-badge off" onclick="sbRestoreIdle(' +
+                jsArg(c.local_node) + ',' + jsArg(c.node) + ',this)" ' +
                 'title="Not tracked for idle timeout (connected outside the kiosk) — click to start enforcing the idle timeout on this connection"><svg class="icon"><use href="#icon-clock"></use></svg></button>'
             : '<span class="idle-badge off" title="Not tracked for idle timeout — connected outside the kiosk"><svg class="icon"><use href="#icon-clock"></use></svg></span>';
         }
@@ -5205,8 +5215,8 @@ async function refreshBoard() {
           ? '<button class="sb-btn disconnect" data-label="X" disabled ' +
               'style="opacity:.4;cursor:not-allowed" ' +
               'title="Your account isn\'t permitted to disconnect nodes"><svg class="icon"><use href="#icon-lock"></use></svg></button>'
-          : '<button class="sb-btn disconnect" title="Disconnect" data-label="X" onclick="sbDisconnect(\'' +
-              esc(c.local_node) + '\',\'' + esc(c.node) + '\',this)">X</button>';
+          : '<button class="sb-btn disconnect" title="Disconnect" data-label="X" onclick="sbDisconnect(' +
+              jsArg(c.local_node) + ',' + jsArg(c.node) + ',this)">X</button>';
         return '<div class="node-row">' +
           '<div class="nr-dot-wrap"><div class="nr-dot' + dotClass + '"></div></div>' +
           '<div class="nr-main">' +
@@ -5453,13 +5463,13 @@ function renderActivityList() {
     }
     var connBtn = localNode
       ? '<div style="display:flex;flex-direction:column;gap:3px;align-items:stretch">' +
-          '<button class="sb-btn connect" onclick="sbConnect(\'' +
-            esc(localNode) + '\',\'' + esc(e.node) + '\',this,false,false)">Connect</button>' +
+          '<button class="sb-btn connect" onclick="sbConnect(' +
+            jsArg(localNode) + ',' + jsArg(e.node) + ',this,false,false)">Connect</button>' +
           '<div style="display:flex;gap:3px">' +
-            '<button class="sb-btn fav" style="flex:0 0 auto" onclick="sbAddFavorite(\'' +
-              esc(e.node) + '\',this)" title="Add node to your Favorites list"><svg class="icon"><use href="#icon-star"></use></svg></button>' +
-            '<button class="sb-btn monitor" style="flex:1" onclick="sbConnect(\'' +
-              esc(localNode) + '\',\'' + esc(e.node) + '\',this,false,true)">Monitor</button>' +
+            '<button class="sb-btn fav" style="flex:0 0 auto" onclick="sbAddFavorite(' +
+              jsArg(e.node) + ',this)" title="Add node to your Favorites list"><svg class="icon"><use href="#icon-star"></use></svg></button>' +
+            '<button class="sb-btn monitor" style="flex:1" onclick="sbConnect(' +
+              jsArg(localNode) + ',' + jsArg(e.node) + ',this,false,true)">Monitor</button>' +
           '</div>' +
         '</div>'
       : '';
@@ -6755,9 +6765,9 @@ function renderFavorites() {
       st.keyups + ' keyups)"') : '';
     var handle  = isCustomSort ? '<span class="fav-drag-handle" title="Drag to reorder"><svg class="icon"><use href="#icon-grip-vertical"></use></svg></span>' : '';
     var dragAttrs = isCustomSort ?
-      ' draggable="true" ondragstart="favRowDragStart(event,\'' + esc(f.node) + '\')"' +
+      ' draggable="true" ondragstart="favRowDragStart(event,' + jsArg(f.node) + ')"' +
       ' ondragover="favRowDragOver(event)" ondragleave="favRowDragLeave(event)"' +
-      ' ondrop="favRowDrop(event,\'' + esc(f.node) + '\')" ondragend="favRowDragEnd(event)"' : '';
+      ' ondrop="favRowDrop(event,' + jsArg(f.node) + ')" ondragend="favRowDragEnd(event)"' : '';
 
     var actions;
     if (isConn && connectorManagedSet[f.node] && !isAdmin) {
@@ -6773,8 +6783,8 @@ function renderFavorites() {
         'style="opacity:.4;cursor:not-allowed" ' +
         'title="Your account isn\'t permitted to disconnect nodes">Disconnect</button>';
     } else if (isConn) {
-      actions = '<button class="sb-btn disconnect" onclick="favDisconnect(\'' +
-        esc(localNode) + '\',\'' + esc(f.node) + '\',this)">Disconnect</button>';
+      actions = '<button class="sb-btn disconnect" onclick="favDisconnect(' +
+        jsArg(localNode) + ',' + jsArg(f.node) + ',this)">Disconnect</button>';
     } else if (anyConn && !isAdmin) {
       /* Kiosk users can only have one connection at a time */
       actions = '<button class="sb-btn connect" disabled ' +
@@ -6784,10 +6794,10 @@ function renderFavorites() {
         'style="opacity:.4;cursor:not-allowed" ' +
         'title="Disconnect all nodes before connecting">Monitor</button>';
     } else {
-      actions = '<button class="sb-btn connect" onclick="favConnect(\'' +
-        esc(localNode) + '\',\'' + esc(f.node) + '\',this)">Connect</button>' +
-        '<button class="sb-btn monitor" onclick="favMonitor(\'' +
-        esc(localNode) + '\',\'' + esc(f.node) + '\',this)">Monitor</button>';
+      actions = '<button class="sb-btn connect" onclick="favConnect(' +
+        jsArg(localNode) + ',' + jsArg(f.node) + ',this)">Connect</button>' +
+        '<button class="sb-btn monitor" onclick="favMonitor(' +
+        jsArg(localNode) + ',' + jsArg(f.node) + ',this)">Monitor</button>';
     }
 
     return '<div class="fav-row' + (isCustomSort ? ' fav-draggable' : '') + '"' + dragAttrs + '>' +
@@ -6795,7 +6805,7 @@ function renderFavorites() {
         '<div class="fav-top">' + handle + dot +
           nodeLink(f.node, 'fav-num') +
           (f.callsign ? callsignLink(f.callsign, 'fav-call', name) : (name ? '<span class="fav-call">' + esc(name) + '</span>' : '')) +
-          '<button class="fav-del-btn" onclick="removeFavorite(\'' + esc(f.node) + '\')" title="Remove from Favorites">✕</button>' +
+          '<button class="fav-del-btn" onclick="removeFavorite(' + jsArg(f.node) + ')" title="Remove from Favorites">✕</button>' +
         '</div>' +
         ((loc || pctText) ? '<div class="fav-loc">' +
           (loc ? '<span class="fav-loc-text">' + esc(loc) + '</span>' : '') +
