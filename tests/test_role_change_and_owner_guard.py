@@ -13,6 +13,11 @@ import app
 
 @pytest.fixture(autouse=True)
 def _reset_rate_limiter():
+    # Before and after: these tests log in often enough that leftover
+    # attempts would throttle the next file's logins (the limiter is
+    # process-wide and not every test file resets it).
+    app.limiter.reset()
+    yield
     app.limiter.reset()
 
 
@@ -109,3 +114,69 @@ class TestLastOwnerGuard:
         r = client.delete(f"/api/users/{_uid('owner3')}")
         assert r.status_code == 400
         assert "last owner" in r.get_json()["error"]
+
+
+class TestLastOwnerGuardIsAtomic:
+    """The early count is only for the error message. The guard that holds
+    is in the UPDATE/DELETE's own WHERE clause, so two concurrent requests
+    can't each pass a count and then remove a different owner."""
+
+    def test_stale_early_check_still_refused_on_update(self, client, create_user, monkeypatch):
+        create_user("owner1", role="owner")
+        _login(client, "owner1")
+        # As if the early check ran while a second owner still existed.
+        monkeypatch.setattr(app, "_is_last_owner", lambda db, user: False)
+        r = client.put(f"/api/users/{_uid('owner1')}", json={"role": "admin"})
+        assert r.status_code == 400
+        assert app.get_db().execute(
+            "SELECT role FROM users WHERE username='owner1'").fetchone()[0] == "owner"
+        assert app.is_auth_configured()
+
+    def test_stale_early_check_still_refused_on_delete(self, client, create_user, monkeypatch):
+        create_user("owner1", role="owner")
+        create_user("su", role="superuser")
+        create_user("su2", role="superuser")
+        _login(client, "su")
+        with client.session_transaction() as s:
+            s["role"] = "owner"  # rank check aside; this is about the write
+        monkeypatch.setattr(app, "_is_last_owner", lambda db, user: False)
+        r = client.delete(f"/api/users/{_uid('owner1')}")
+        assert r.status_code == 400
+        assert app.get_db().execute(
+            "SELECT COUNT(*) FROM users WHERE role='owner'").fetchone()[0] == 1
+
+    def test_concurrent_cross_demotion_leaves_an_owner(self, fresh_db, create_user, monkeypatch):
+        import threading
+        # Only the SQL guard stands between the two requests here.
+        monkeypatch.setattr(app, "_is_last_owner", lambda db, user: False)
+        for attempt in range(10):
+            app.limiter.reset()  # two logins per attempt would trip /login's limit
+            fresh_db.execute("DELETE FROM users")
+            fresh_db.commit()
+            create_user("a", role="owner")
+            create_user("b", role="owner")
+            clients = {n: app.app.test_client() for n in ("a", "b")}
+            for n, c in clients.items():
+                _login(c, n)
+            target = {"a": _uid("b"), "b": _uid("a")}
+            barrier = threading.Barrier(2)
+            codes = {}
+
+            def go(n):
+                barrier.wait()
+                codes[n] = clients[n].put(f"/api/users/{target[n]}",
+                                          json={"role": "admin"}).status_code
+                getattr(app._db_local, "conn", None) and app._db_local.conn.close()
+
+            threads = [threading.Thread(target=go, args=(n,)) for n in ("a", "b")]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            owners = fresh_db.execute(
+                "SELECT COUNT(*) FROM users WHERE role='owner'").fetchone()[0]
+            assert owners == 1, f"attempt {attempt}: {owners} owners left, codes {codes}"
+            # One wins. The other is refused either by the SQL guard (400,
+            # they raced inside the route) or, if the winner committed first,
+            # by its own session ending on the role change (401).
+            assert sorted(codes.values())[0] == 200 and sorted(codes.values())[1] in (400, 401), codes

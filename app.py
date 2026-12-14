@@ -7662,6 +7662,23 @@ def api_users_create():
         return jsonify({"error": f"Username '{username}' already exists."}), 409
 
 
+# The last owner must not be demoted or deleted (see api_users_update()).
+# _is_last_owner() is the early check, for a clear error message; the real
+# guard is _KEEPS_AN_OWNER_SQL in the write's own WHERE clause. Two
+# concurrent requests (each thread has its own connection) could both pass a
+# separate count and then each remove a different owner; a single UPDATE or
+# DELETE holds SQLite's write lock while it evaluates its WHERE, so the count
+# it sees is the one it writes against.
+_KEEPS_AN_OWNER_SQL = ("(role != 'owner' OR "
+                       "(SELECT COUNT(*) FROM users WHERE role='owner') > 1)")
+
+
+def _is_last_owner(db, user):
+    if user["role"] != "owner":
+        return False
+    return db.execute("SELECT COUNT(*) FROM users WHERE role='owner'").fetchone()[0] <= 1
+
+
 @app.route("/api/users/<int:uid>", methods=["PUT"])
 def api_users_update(uid):
     data        = request.json or {}
@@ -7692,10 +7709,8 @@ def api_users_update(uid):
     # left, is_auth_configured() goes false and /login offers first-run
     # "Create Account" -- as owner -- to any visitor. A fresh install has
     # exactly one owner and nothing else, so one self-demotion did that.
-    if user["role"] == "owner" and new_role != "owner":
-        owner_count = db.execute("SELECT COUNT(*) FROM users WHERE role='owner'").fetchone()[0]
-        if owner_count <= 1:
-            return jsonify({"error": "Cannot change the last owner account."}), 400
+    if new_role != "owner" and _is_last_owner(db, user):
+        return jsonify({"error": "Cannot change the last owner account."}), 400
     updates = []
     params  = []
     epoch_bumped = False
@@ -7829,7 +7844,13 @@ def api_users_update(uid):
         return jsonify({"ok": True, "note": "Nothing to update"})
     params.append(uid)
     try:
-        db.execute(f"UPDATE users SET {', '.join(updates)} WHERE id=?", params)
+        where = "id=?" + (f" AND {_KEEPS_AN_OWNER_SQL}" if new_role != "owner" else "")
+        cur = db.execute(f"UPDATE users SET {', '.join(updates)} WHERE {where}", params)
+        if cur.rowcount == 0:
+            # The early check passed but another request removed the other
+            # owner in between.
+            db.rollback()
+            return jsonify({"error": "Cannot change the last owner account."}), 400
         db.commit()
     except sqlite3.IntegrityError as e:
         if "callsign" in str(e).lower():
@@ -7869,11 +7890,12 @@ def api_users_delete(uid):
         su_count = db.execute("SELECT COUNT(*) FROM users WHERE role='superuser'").fetchone()[0]
         if su_count <= 1:
             return jsonify({"error": "Cannot delete the last superuser account."}), 400
-    if user["role"] == "owner":
-        owner_count = db.execute("SELECT COUNT(*) FROM users WHERE role='owner'").fetchone()[0]
-        if owner_count <= 1:
-            return jsonify({"error": "Cannot delete the last owner account."}), 400
-    db.execute("DELETE FROM users WHERE id=?", (uid,))
+    if _is_last_owner(db, user):
+        return jsonify({"error": "Cannot delete the last owner account."}), 400
+    cur = db.execute(f"DELETE FROM users WHERE id=? AND {_KEEPS_AN_OWNER_SQL}", (uid,))
+    if cur.rowcount == 0:
+        db.rollback()
+        return jsonify({"error": "Cannot delete the last owner account."}), 400
     db.commit()
     log("INFO", f"[USERS] Deleted user '{user['username']}' (id={uid})")
     prov = None
