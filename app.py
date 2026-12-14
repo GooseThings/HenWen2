@@ -5115,6 +5115,16 @@ def _remember_meshtastic_node_name(nodeinfo):
         log("WARN", f"[MESHTASTIC] Failed to persist node name (not fatal): {e}")
 
 
+def _meshtastic_handle_message(psk, msg):
+    """paho-mqtt's entry point. Messages arrive on paho's own network thread
+    (loop_start()), which has its own cached DB connection that the poll
+    loop's _db_end_unit() can't reach, so each message is its own unit."""
+    try:
+        _meshtastic_on_message(psk, msg)
+    finally:
+        _db_end_unit("Meshtastic message")
+
+
 def _meshtastic_on_message(psk, msg):
     global _meshtastic_raw_count, _meshtastic_decoded_count, _meshtastic_dup_count
     with _meshtastic_lock:
@@ -5257,7 +5267,7 @@ def _meshtastic_poll_loop():
         topic = f"{root_topic}/2/e/{channel_name}/#"
         client = mqtt_client.Client()
         client.username_pw_set(MESHTASTIC_MQTT_USERNAME, MESHTASTIC_MQTT_PASSWORD)
-        client.on_message = lambda c, u, msg, _psk=psk: _meshtastic_on_message(_psk, msg)
+        client.on_message = lambda c, u, msg, _psk=psk: _meshtastic_handle_message(_psk, msg)
         disconnected = threading.Event()
         client.on_disconnect = lambda c, u, rc: disconnected.set()
         # Subscribe from on_connect rather than once, inline, before
@@ -13045,6 +13055,16 @@ _irc_relay_client_ref = {"client": None}
 _irc_relay_lock = threading.Lock()
 
 
+def _irc_relay_handle_message(nick, text):
+    """IRCClient.read_loop()'s callback. read_loop() blocks for the whole
+    connection, so the reconnect loop's _db_end_unit() only runs between
+    connections; each inbound message is its own unit instead."""
+    try:
+        _irc_relay_on_message(nick, text)
+    finally:
+        _db_end_unit("IRC message")
+
+
 def _irc_relay_on_message(nick, text):
     try:
         db = get_db()
@@ -13127,7 +13147,7 @@ def _irc_relay_loop():
                 _irc_relay_client_ref["client"] = client
             log("INFO", f"[IRC-RELAY] Connected to {cfg['host']}:{cfg['port']} "
                         f"as {cfg['nick']}, joined {cfg['channel']}")
-            client.read_loop(on_message=_irc_relay_on_message)  # blocks until disconnect
+            client.read_loop(on_message=_irc_relay_handle_message)  # blocks until disconnect
         except Exception as e:
             backoff = min(backoff + 1, 6)
             sleep_s = min(30 * (2 ** backoff), 900)

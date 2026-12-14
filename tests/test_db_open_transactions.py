@@ -120,3 +120,28 @@ def test_every_db_loop_starts_its_iteration_at_a_boundary():
             if not ok:
                 missing.append(f"{name} (line {node.lineno})")
     assert not missing, "loops without _db_end_unit() at the top: " + ", ".join(missing)
+
+
+@pytest.mark.parametrize("handler,inner,args", [
+    ("_meshtastic_handle_message", "_meshtastic_on_message", ("psk", object())),
+    ("_irc_relay_handle_message", "_irc_relay_on_message", ("nick", "text")),
+])
+def test_message_callbacks_end_their_own_unit(fresh_db, monkeypatch, handler, inner, args):
+    """MQTT and IRC messages are handled on threads whose loops never come
+    back to the top while connected, so each message must clean up after
+    itself, even when it raises."""
+    def leaves_a_transaction_open(*a):
+        app.get_db().execute(
+            "INSERT INTO settings (key, value) VALUES ('orphan', '1')")
+        raise RuntimeError("boom")
+    monkeypatch.setattr(app, inner, leaves_a_transaction_open)
+    with pytest.raises(RuntimeError):
+        getattr(app, handler)(*args)
+    assert not fresh_db.in_transaction
+    assert fresh_db.execute("SELECT 1 FROM settings WHERE key='orphan'").fetchone() is None
+
+
+def test_callbacks_are_registered_through_the_wrappers():
+    src = open(app.__file__).read()
+    assert "_meshtastic_handle_message(_psk, msg)" in src
+    assert "read_loop(on_message=_irc_relay_handle_message)" in src
