@@ -48,7 +48,7 @@ class TestDatabaseErrorFailsClosed:
     def test_auth_state_reports_the_error(self, broken_db):
         state, detail = app._auth_state()
         assert state == "db_error"
-        assert "unable to open database file" in detail
+        assert detail == "The database file or its folder can't be opened."
         assert app.is_auth_configured() is False
 
     def test_login_page_explains_instead_of_offering_setup(self, client, broken_db):
@@ -56,7 +56,10 @@ class TestDatabaseErrorFailsClosed:
         assert r.status_code == 503
         body = r.get_data(as_text=True)
         assert "can't open its database" in body
-        assert "unable to open database file" in body
+        assert "be opened" in body
+        # The raw exception text stays in the journal, not on a public page.
+        assert "unable to open database file" not in body
+        assert "OperationalError" not in body
         assert f"systemctl restart {app.SERVICE_NAME}" in body
         assert "Create Account" not in body
         assert 'name="password"' not in body
@@ -75,6 +78,21 @@ class TestDatabaseErrorFailsClosed:
         r = client.get("/api/status/board")
         assert r.status_code == 503
         assert "database" in r.get_json()["error"]
+
+    @pytest.mark.parametrize("exc,expect", [
+        (sqlite3.OperationalError("database is locked (code 5)"), "locked"),
+        (sqlite3.OperationalError("attempt to write a readonly database"), "allowed"),
+        (sqlite3.DatabaseError("file is not a database"), "damaged"),
+        (sqlite3.OperationalError("disk I/O error"), "failing"),
+        (RuntimeError("/secret/path weird"), "Unexpected"),
+    ])
+    def test_error_kinds_never_echo_the_exception(self, exc, expect):
+        kind = app._db_error_kind(exc)
+        assert expect in kind and str(exc) not in kind
+
+    def test_api_does_not_echo_the_exception(self, client, broken_db):
+        body = client.get("/api/status/board").get_data(as_text=True)
+        assert "unable to open database file" not in body
 
     def test_logged_once_per_distinct_error(self, broken_db, monkeypatch):
         lines = []

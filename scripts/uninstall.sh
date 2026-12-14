@@ -141,6 +141,16 @@ if [ "$PURGE" = "1" ]; then
         rm -rf "$path"
         echo "      removed $path"
     done
+    # Asterisk keeps the per-account SIP endpoints and their dialplan loaded
+    # after their files are gone; reload so the deleted credentials stop
+    # working now (same reloads as setup/sip-users/rollback.sh).
+    if systemctl is-active --quiet asterisk 2>/dev/null; then
+        echo "      Reloading Asterisk's SIP accounts and dialplan..."
+        asterisk -rx "module reload res_pjsip.so" >/dev/null 2>&1 \
+            || echo "      WARNING: PJSIP reload failed; run: sudo asterisk -rx 'module reload res_pjsip.so'"
+        asterisk -rx "dialplan reload" >/dev/null 2>&1 \
+            || echo "      WARNING: dialplan reload failed; run: sudo asterisk -rx 'dialplan reload'"
+    fi
 fi
 
 echo ""

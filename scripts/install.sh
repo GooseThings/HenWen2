@@ -78,6 +78,17 @@ case "$INSTALL_MODE" in
     in-place)  echo "Installing HenWen 2.0 from its checkout at $INSTALL_DIR." ;;
     reinstall) echo "Repairing the existing HenWen 2.0 install at $INSTALL_DIR (--reinstall)." ;;
 esac
+if [ "$INSTALL_MODE" = "reinstall" ]; then
+    # A repair keeps the unit file, and with it any web port the owner set in
+    # Manager; every port-dependent step below (conflict check, Apache
+    # discovery, firewall, the startup wait) must use that one.
+    _saved_port=$(sed -n 's/^Environment="\{0,1\}PORT=\([0-9]\{1,5\}\)"\{0,1\}[[:space:]]*$/\1/p' \
+                  "/etc/systemd/system/${SERVICE_NAME}.service" 2>/dev/null | tail -n1)
+    if [ -n "$_saved_port" ] && [ "$_saved_port" != "$PORT" ]; then
+        echo "Using the web port saved in ${SERVICE_NAME}.service: $_saved_port"
+        PORT="$_saved_port"
+    fi
+fi
 echo ""
 
 # ── Pre-rename ASL3-EZ install ────────────────────────────
@@ -618,17 +629,38 @@ echo "[11/11] Enabling and starting $SERVICE_NAME..."
 systemctl enable "$SERVICE_NAME"
 systemctl restart "$SERVICE_NAME"
 
-# "active" only means the process launched. Wait until HenWen actually
-# answers on its port (first start compiles a large app), or gives up.
-HENWEN_UP=0
-for _i in $(seq 1 30); do
-    if ! systemctl is-active --quiet "$SERVICE_NAME"; then
-        systemctl is-failed --quiet "$SERVICE_NAME" && break
-    elif python3 -c "import socket,sys; s=socket.socket(); s.settimeout(1); sys.exit(s.connect_ex(('127.0.0.1', $PORT)))" 2>/dev/null; then
-        HENWEN_UP=1; break
-    fi
-    sleep 1
-done
+# "active" only means the process launched, and gunicorn accepts
+# connections before its worker has finished loading the app. Wait for a real
+# HTTP answer from the login page: 200 is up; 503 there is HenWen saying it
+# can't open its database (see _db_error_help() in app.py).
+henwen_http_status() {
+    python3 - "$PORT" <<'PY' 2>/dev/null
+import sys, urllib.request, urllib.error
+try:
+    print(urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/login", timeout=3).status)
+except urllib.error.HTTPError as e:
+    print(e.code)
+except Exception:
+    print(0)
+PY
+}
+henwen_wait_up() {
+    HENWEN_UP=0; HENWEN_HTTP=0
+    local _i
+    for _i in $(seq 1 45); do
+        if ! systemctl is-active --quiet "$SERVICE_NAME"; then
+            systemctl is-failed --quiet "$SERVICE_NAME" && return
+        else
+            HENWEN_HTTP=$(henwen_http_status)
+            case "$HENWEN_HTTP" in
+                200) HENWEN_UP=1; return ;;
+                503) return ;;
+            esac
+        fi
+        sleep 1
+    done
+}
+henwen_wait_up
 
 if [ "$HENWEN_UP" = "1" ]; then
     IP=$(hostname -I | awk '{print $1}')
@@ -644,7 +676,12 @@ if [ "$HENWEN_UP" = "1" ]; then
     # ami-setup.sh would otherwise pick HenWen2.
     AMI_OK=1
     HENWEN_SERVICE="$SERVICE_NAME" bash "$INSTALL_DIR/scripts/ami-setup.sh" || AMI_OK=0
+    # ami-setup.sh restarts HenWen with its new AMI credentials; make sure it
+    # came back before printing the address.
+    henwen_wait_up
+fi
 
+if [ "$HENWEN_UP" = "1" ]; then
     if [ -n "$HTTPS_HOSTNAME" ]; then
         HTTPS_PORT_SUFFIX=""
         [ -n "$HTTPS_PORT_VAL" ] && [ "$HTTPS_PORT_VAL" != "443" ] && HTTPS_PORT_SUFFIX=":${HTTPS_PORT_VAL}"
@@ -685,6 +722,17 @@ if [ "$HENWEN_UP" = "1" ]; then
     echo "  Updates:   Manager > Launch Updater"
     echo "  Help:      https://github.com/GooseThings/HenWen2/wiki"
     echo "============================================"
+elif [ "$HENWEN_HTTP" = "503" ]; then
+    echo ""
+    echo "ERROR: $SERVICE_NAME is running but can't open its database"
+    echo "  (/etc/asterisk/henwen2.db). Its last log lines:"
+    echo ""
+    journalctl -u "$SERVICE_NAME" -n 25 --no-pager 2>/dev/null | sed 's/^/    /'
+    echo ""
+    echo "  The asterisk user must be able to write /etc/asterisk. Check with"
+    echo "    ls -ld /etc/asterisk /etc/asterisk/henwen2.db"
+    echo "  then: sudo systemctl restart $SERVICE_NAME"
+    exit 1
 else
     echo ""
     echo "ERROR: $SERVICE_NAME didn't start answering on port $PORT. Its last log lines:"

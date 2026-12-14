@@ -1842,9 +1842,26 @@ def _auth_state():
         if msg != _auth_db_error_logged:      # once per distinct error, not per request
             _auth_db_error_logged = msg
             log("ERROR", f"[AUTH] Can't read the account database {DB_PATH}: {msg}")
-        return ("db_error", msg)
+        # The raw exception stays in the journal; visitors (this page is
+        # public) get one of a few fixed descriptions.
+        return ("db_error", _db_error_kind(e))
     _auth_db_error_logged = None
     return ("configured", None) if row else ("setup", None)
+
+
+def _db_error_kind(exc):
+    text = str(exc).lower()
+    if "locked" in text or "busy" in text:
+        return "The database is locked by another program."
+    if "readonly" in text or "read-only" in text or "permission" in text or isinstance(exc, PermissionError):
+        return "HenWen isn't allowed to write the database or its folder."
+    if "unable to open" in text or isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+        return "The database file or its folder can't be opened."
+    if "malformed" in text or "not a database" in text or "corrupt" in text:
+        return "The database file is damaged."
+    if "disk" in text and ("full" in text or "i/o" in text):
+        return "The disk is full or failing."
+    return "Unexpected database error (details in the service log)."
 
 
 def is_auth_configured():
