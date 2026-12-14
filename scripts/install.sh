@@ -1,14 +1,37 @@
 #!/bin/bash
-# HenWen - Installer
-# https://www.github.com/GooseThings/HenWen/
-# Run as root — either `sudo bash install.sh`, or `bash install.sh` from a
-# root shell. sudo is a convenience here, not a dependency: this script only
-# ever requires EUID 0 and never invokes sudo itself.
+# HenWen 2.0 - Installer
+# https://github.com/GooseThings/HenWen2
+# Run as root — either `sudo bash scripts/install.sh`, or `bash
+# scripts/install.sh` from a root shell. sudo is a convenience here, not a
+# dependency: this script only ever requires EUID 0 and never invokes sudo
+# itself.
+#
+# Installs HenWen 2.0 as a git checkout at /opt/HenWen2 (so Manager > Launch
+# Updater works), running as the HenWen2 systemd service with its own
+# database, /etc/asterisk/henwen2.db. scripts/install-preflight.sh checks the
+# machine first and stops, having changed nothing, if HenWen 1.x or 2.0 is
+# already installed (there's no 1.x -> 2.0 migration yet) or AllStarLink 3
+# isn't there.
 set -e
 
-INSTALL_DIR="/opt/HenWen"
-SERVICE_NAME="HenWen"
+INSTALL_DIR="/opt/HenWen2"
+SERVICE_NAME="HenWen2"
+REPO_URL="https://github.com/GooseThings/HenWen2.git"
 PORT="${PORT:-5000}"
+REINSTALL=0
+for _arg in "$@"; do
+    case "$_arg" in
+        --reinstall) REINSTALL=1 ;;
+        -h|--help)
+            echo "Usage: sudo bash scripts/install.sh [--reinstall]"
+            echo ""
+            echo "  --reinstall  HenWen 2.0 is already installed: redo the system steps"
+            echo "               (packages, folders, permissions, sudo rules, AMI user)"
+            echo "               without touching its code, service settings or accounts."
+            exit 0 ;;
+        *) echo "Unknown option: $_arg (try --help)"; exit 1 ;;
+    esac
+done
 # Opt-out for the Apache/low-latency-audio step below (see "Setting up
 # Apache for low-latency RX audio"). Set to 1 for a scripted/CI/cloud-init
 # install that shouldn't have this script install an extra web server,
@@ -17,7 +40,7 @@ SKIP_APACHE_SETUP="${SKIP_APACHE_SETUP:-0}"
 
 echo ""
 echo "============================================"
-echo "  HenWen AllStarLink 3 Node Manager"
+echo "  HenWen 2.0 AllStarLink 3 Node Manager"
 echo "  Installer  -  by N8GMZ"
 echo "============================================"
 echo ""
@@ -38,6 +61,35 @@ fi
 # INSTALL_DIR in particular) works on the whole checkout, so run from its
 # top level regardless of where it was invoked from.
 cd "$(cd "$(dirname "$0")/.." && pwd)"
+SRC_DIR="$(pwd -P)"
+
+# ── Pre-flight ────────────────────────────────────────────
+# Refuses (changing nothing) on a machine that already has HenWen 1.x or 2.0,
+# or isn't running AllStarLink 3; sets INSTALL_MODE (fresh / in-place /
+# reinstall). See scripts/install-preflight.sh.
+# shellcheck source=install-preflight.sh
+. "$SRC_DIR/scripts/install-preflight.sh"
+_pf_rc=0
+SRC_DIR="$SRC_DIR" INSTALL_DIR="$INSTALL_DIR" SERVICE_NAME="$SERVICE_NAME" \
+    REINSTALL="$REINSTALL" henwen_preflight || _pf_rc=$?
+[ "$_pf_rc" -eq 0 ] || exit "$_pf_rc"
+case "$INSTALL_MODE" in
+    fresh)     echo "Installing HenWen 2.0 to $INSTALL_DIR." ;;
+    in-place)  echo "Installing HenWen 2.0 from its checkout at $INSTALL_DIR." ;;
+    reinstall) echo "Repairing the existing HenWen 2.0 install at $INSTALL_DIR (--reinstall)." ;;
+esac
+if [ "$INSTALL_MODE" = "reinstall" ]; then
+    # A repair keeps the unit file, and with it any web port the owner set in
+    # Manager; every port-dependent step below (conflict check, Apache
+    # discovery, firewall, the startup wait) must use that one.
+    _saved_port=$(sed -n 's/^Environment="\{0,1\}PORT=\([0-9]\{1,5\}\)"\{0,1\}[[:space:]]*$/\1/p' \
+                  "/etc/systemd/system/${SERVICE_NAME}.service" 2>/dev/null | tail -n1)
+    if [ -n "$_saved_port" ] && [ "$_saved_port" != "$PORT" ]; then
+        echo "Using the web port saved in ${SERVICE_NAME}.service: $_saved_port"
+        PORT="$_saved_port"
+    fi
+fi
+echo ""
 
 # ── Pre-rename ASL3-EZ install ────────────────────────────
 # HenWen was called ASL3-EZ until 2026-07 (see CLAUDE.md "Service
@@ -102,6 +154,11 @@ fi
 if ! python3 -c "import ensurepip" &>/dev/null; then
     NEED_PKGS+=(python3-venv python3-full)
 fi
+# git: HenWen is installed as a git checkout so Launch Updater can update it.
+# ffmpeg: Announcement/Node ID uploads, recording, the Stream Relay and the
+# 1.x-style Listen stream all convert audio with it.
+command -v git    &>/dev/null || NEED_PKGS+=(git)
+command -v ffmpeg &>/dev/null || NEED_PKGS+=(ffmpeg)
 
 if [ ${#NEED_PKGS[@]} -gt 0 ]; then
     echo "[1/11] Missing required package(s): ${NEED_PKGS[*]}"
@@ -120,25 +177,43 @@ if [ ${#NEED_PKGS[@]} -gt 0 ]; then
     echo "      Installing: ${NEED_PKGS[*]}"
     apt-get install -y "${NEED_PKGS[@]}"
 else
-    echo "[1/11] Python 3 found: $(python3 --version), venv module available."
+    echo "[1/11] Required packages present: $(python3 --version), venv, git, ffmpeg."
 fi
 
-# ── Copy files ────────────────────────────────────────────
-echo "[2/11] Installing to $INSTALL_DIR..."
-mkdir -p "$INSTALL_DIR"
-# Re-running this script from inside a checkout that already *is*
-# INSTALL_DIR (e.g. /opt/HenWen's own live git checkout, used to pick up a
-# sudoers rule added after the initial install) makes `cp -r .
-# "$INSTALL_DIR/"` a same-file no-op that cp refuses to do — under `set -e`
-# that would otherwise abort the whole script before reaching the later
-# steps (sudoers rule, firewall, service enable). Skip the copy in that one
-# case; every other file/permission/service step below still runs.
-if [ "$(pwd -P)" = "$(cd "$INSTALL_DIR" && pwd -P)" ]; then
-    echo "      Already running from $INSTALL_DIR — skipping copy."
-else
-    cp -r . "$INSTALL_DIR/"
-fi
-chmod 755 "$INSTALL_DIR"          # standard app dir: owner rwx, group rx, others rx
+# ── Install the code ──────────────────────────────────────
+# As a git checkout, because scripts/update.sh (Manager > Launch Updater)
+# updates HenWen by fetching main and resetting to it. Cloned from the
+# checkout this script runs from, so you get exactly what you downloaded;
+# origin then points at the public repo for future updates.
+echo "[2/11] Installing HenWen to $INSTALL_DIR..."
+case "$INSTALL_MODE" in
+    reinstall)
+        echo "      --reinstall: leaving the code in $INSTALL_DIR as it is"
+        echo "      (update it with Manager > Launch Updater or scripts/update.sh)." ;;
+    in-place)
+        echo "      Running from $INSTALL_DIR itself, so there's nothing to copy."
+        if ! git -C "$INSTALL_DIR" rev-parse --git-dir &>/dev/null; then
+            echo "      WARNING: $INSTALL_DIR isn't a git checkout, so Launch Updater won't"
+            echo "      be able to update it. Install from a git clone to get updates:"
+            echo "        sudo git clone $REPO_URL $INSTALL_DIR"
+        fi ;;
+    fresh)
+        if git -C "$SRC_DIR" rev-parse --git-dir &>/dev/null; then
+            if [ -n "$(git -C "$SRC_DIR" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+                echo "      NOTE: $SRC_DIR has uncommitted changes. Only committed files are installed."
+            fi
+            git clone --quiet --no-hardlinks "$SRC_DIR" "$INSTALL_DIR"
+            git -C "$INSTALL_DIR" remote set-url origin "$REPO_URL"
+            echo "      Installed $(git -C "$INSTALL_DIR" log -1 --format='%h (%cs)')."
+        else
+            # A downloaded archive rather than a clone.
+            mkdir -p "$INSTALL_DIR"
+            cp -a . "$INSTALL_DIR/"
+            echo "      WARNING: this copy isn't a git checkout, so Launch Updater won't be"
+            echo "      able to update it. To get updates, install from a git clone instead:"
+            echo "        git clone $REPO_URL"
+        fi ;;
+esac
 chmod +x "$INSTALL_DIR/scripts/"*.sh "$INSTALL_DIR/setup/"*/*.sh 2>/dev/null || true
 
 # ── Virtual environment ───────────────────────────────────
@@ -146,6 +221,15 @@ echo "[3/11] Creating Python virtual environment..."
 python3 -m venv "$INSTALL_DIR/venv"
 "$INSTALL_DIR/venv/bin/pip" install --quiet --upgrade pip
 "$INSTALL_DIR/venv/bin/pip" install --quiet -r "$INSTALL_DIR/requirements.txt"
+
+# The service runs as asterisk and only needs to read and run these files.
+# sudoers lets asterisk run scripts under $INSTALL_DIR as root, and
+# update.sh runs venv/bin/pip as root, so asterisk must not be able to change
+# any of it: root-owned, nothing group/other-writable. Nothing writes into
+# $INSTALL_DIR at runtime (data lives in /etc/asterisk, /var/lib/asterisk and
+# /usr/share/asterisk/sounds).
+chown -R root:root "$INSTALL_DIR"
+chmod -R u+rwX,go+rX,go-w "$INSTALL_DIR"
 
 # ── rpt_backups directory ─────────────────────────────────
 echo "[4/11] Creating backup directory..."
@@ -171,10 +255,11 @@ mkdir -p /usr/share/asterisk/sounds/henwen
 chown asterisk:asterisk /usr/share/asterisk/sounds/henwen
 chmod 750 /usr/share/asterisk/sounds/henwen
 
-# Fix ownership of the database so the service can write it as the asterisk user
-if [ -f /etc/asterisk/henwen.db ]; then
-    chown asterisk:asterisk /etc/asterisk/henwen.db
-fi
+# Fix ownership of the database so the service can write it as the asterisk
+# user (it's created on first start if it doesn't exist).
+for _db in /etc/asterisk/henwen2.db /etc/asterisk/henwen2.db-wal /etc/asterisk/henwen2.db-shm; do
+    [ -f "$_db" ] && chown asterisk:asterisk "$_db"
+done
 
 # ── Verify rpt.conf accessible ────────────────────────────
 echo "[5/11] Checking rpt.conf..."
@@ -183,7 +268,8 @@ if [ -f /etc/asterisk/rpt.conf ]; then
     ls -la /etc/asterisk/rpt.conf
 else
     echo "      WARNING: /etc/asterisk/rpt.conf not found."
-    echo "      The editor will still start but rpt.conf must exist to edit."
+    echo "      HenWen will start, but it needs a configured node. Set one up with"
+    echo "      sudo asl-menu, then check Manager > Getting Started."
 fi
 
 # ── Ensure app_mixmonitor is loaded ───────────────────────
@@ -413,8 +499,13 @@ if [ -f /etc/systemd/system/asl3-rpt-editor.service ]; then
 fi
 
 SERVICE_FILE_DEST="/etc/systemd/system/${SERVICE_NAME}.service"
+if [ "$INSTALL_MODE" = "reinstall" ] && [ -f "$SERVICE_FILE_DEST" ]; then
+    # Its SECRET_KEY, AMI credentials and any ports/paths changed in Manager
+    # all live in this file; a repair must not reset them.
+    echo "      --reinstall: keeping the existing $SERVICE_FILE_DEST."
+else
 
-# Every checked-in HenWen.service ships the same placeholder
+# Every checked-in HenWen2.service ships the same placeholder
 # SECRET_KEY=henwen-change-me-in-production -- a plain `cp` would leave
 # every fresh install signing session cookies with that identical,
 # publicly-known key until an admin happens to notice the Dashboard's
@@ -430,7 +521,7 @@ if [ -f "$SERVICE_FILE_DEST" ]; then
     PREV_SECRET_KEY=$(sed -n 's/^Environment="\?SECRET_KEY=\([^"]*\)"\?[[:space:]]*$/\1/p' "$SERVICE_FILE_DEST" | head -1)
 fi
 
-cp "$INSTALL_DIR/systemd/HenWen.service" "$SERVICE_FILE_DEST"
+cp "$INSTALL_DIR/systemd/HenWen2.service" "$SERVICE_FILE_DEST"
 
 if [ -n "$PREV_SECRET_KEY" ] && [ "$PREV_SECRET_KEY" != "henwen-change-me-in-production" ]; then
     echo "      Preserving existing SECRET_KEY from previous install."
@@ -447,13 +538,14 @@ sed -i "s|^Environment=\"\?SECRET_KEY=.*|Environment=\"SECRET_KEY=${NEW_SECRET_K
 # got the Apache /ws-audio proxy wired up AND HTTPS succeeded -- WebCodecs
 # needs a secure context, so defaulting to lowlatency without HTTPS would be
 # a no-op label with no real behavior change from legacy. Otherwise the
-# checked-in HenWen.service template (no RX_AUDIO_DEFAULT_PATH line at all)
+# checked-in HenWen2.service template (no RX_AUDIO_DEFAULT_PATH line at all)
 # is left as-is and the DB falls back to today's 'legacy' default, same as
 # ever.
 if [ "$WS_AUDIO_DEFAULT_OK" = "1" ]; then
     sed -i '/^\[Install\]/i Environment="RX_AUDIO_DEFAULT_PATH=lowlatency"' "$SERVICE_FILE_DEST"
     echo "      RX_AUDIO_DEFAULT_PATH=lowlatency added to $SERVICE_FILE_DEST"
 fi
+fi   # not a --reinstall
 
 systemctl daemon-reload
 
@@ -481,15 +573,15 @@ else
 fi
 
 # ── Sudoers rule for privileged systemctl actions ─────────
-# The service runs unprivileged as User=asterisk (see HenWen.service), but
+# The service runs unprivileged as User=asterisk (see HenWen2.service), but
 # the Dashboard's "Restart Asterisk" button, secret-key rotation, port
 # rotation, the "Launch Updater" button, and the Settings/Diagnostics pages'
 # "Apply" buttons for the AudioSocket tap, low-latency RX audio proxy, and
 # browser TX setup need to run `systemctl restart asterisk`, `systemctl
-# restart HenWen`, `systemctl daemon-reload`, rotate_secret_key.sh /
+# restart HenWen2`, `systemctl daemon-reload`, rotate_secret_key.sh /
 # update_service_ports.sh (the only code allowed to edit the root-owned unit
 # file's SECRET_KEY/PORT/AMI_PORT lines — see app.py's api_set_secret_key /
-# api_set_ports), (via systemd-run, so it survives outside HenWen.service's
+# api_set_ports), (via systemd-run, so it survives outside HenWen2.service's
 # own cgroup) update.sh, setup/audiosocket-tap/apply.sh (edits
 # /etc/asterisk/modules.conf and custom/extensions.conf, loads Asterisk
 # modules live — see setup/audiosocket-tap/README.md), setup/ws-audio/apply.sh (edits
@@ -536,9 +628,41 @@ fi
 echo "[11/11] Enabling and starting $SERVICE_NAME..."
 systemctl enable "$SERVICE_NAME"
 systemctl restart "$SERVICE_NAME"
-sleep 2
 
-if systemctl is-active --quiet "$SERVICE_NAME"; then
+# "active" only means the process launched, and gunicorn accepts
+# connections before its worker has finished loading the app. Wait for a real
+# HTTP answer from the login page: 200 is up; 503 there is HenWen saying it
+# can't open its database (see _db_error_help() in app.py).
+henwen_http_status() {
+    python3 - "$PORT" <<'PY' 2>/dev/null
+import sys, urllib.request, urllib.error
+try:
+    print(urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/login", timeout=3).status)
+except urllib.error.HTTPError as e:
+    print(e.code)
+except Exception:
+    print(0)
+PY
+}
+henwen_wait_up() {
+    HENWEN_UP=0; HENWEN_HTTP=0
+    local _i
+    for _i in $(seq 1 45); do
+        if ! systemctl is-active --quiet "$SERVICE_NAME"; then
+            systemctl is-failed --quiet "$SERVICE_NAME" && return
+        else
+            HENWEN_HTTP=$(henwen_http_status)
+            case "$HENWEN_HTTP" in
+                200) HENWEN_UP=1; return ;;
+                503) return ;;
+            esac
+        fi
+        sleep 1
+    done
+}
+henwen_wait_up
+
+if [ "$HENWEN_UP" = "1" ]; then
     IP=$(hostname -I | awk '{print $1}')
     # ami-setup.sh's own output (manager.conf dump, AMI login test, service
     # restart) runs BEFORE this summary, not after -- it's the noisiest part
@@ -550,32 +674,76 @@ if systemctl is-active --quiet "$SERVICE_NAME"; then
     echo "  Running AMI setup now..."
     # Name the unit explicitly: on a box with both HenWen and HenWen2,
     # ami-setup.sh would otherwise pick HenWen2.
-    HENWEN_SERVICE="$SERVICE_NAME" bash "$INSTALL_DIR/scripts/ami-setup.sh" || true
+    AMI_OK=1
+    HENWEN_SERVICE="$SERVICE_NAME" bash "$INSTALL_DIR/scripts/ami-setup.sh" || AMI_OK=0
+    # ami-setup.sh restarts HenWen with its new AMI credentials; make sure it
+    # came back before printing the address.
+    henwen_wait_up
+fi
 
-    echo ""
-    echo "============================================"
-    echo "  Installation complete!"
-    echo ""
-    echo "  Open your browser:"
+if [ "$HENWEN_UP" = "1" ]; then
     if [ -n "$HTTPS_HOSTNAME" ]; then
         HTTPS_PORT_SUFFIX=""
         [ -n "$HTTPS_PORT_VAL" ] && [ "$HTTPS_PORT_VAL" != "443" ] && HTTPS_PORT_SUFFIX=":${HTTPS_PORT_VAL}"
-        echo "    https://${HTTPS_HOSTNAME}${HTTPS_PORT_SUFFIX}"
-        echo "    http://${IP}:${PORT}   (direct, bypasses Apache -- legacy RX audio only)"
+        MAIN_URL="https://${HTTPS_HOSTNAME}${HTTPS_PORT_SUFFIX}"
     elif [ "$HAVE_APACHE_VHOST" = "1" ]; then
-        echo "    http://${IP}/"
-        echo "    http://${IP}:${PORT}   (direct, bypasses Apache -- legacy RX audio only)"
+        MAIN_URL="http://${IP}/"
     else
-        echo "    http://${IP}:${PORT}"
+        MAIN_URL="http://${IP}:${PORT}"
     fi
     echo ""
-    echo "  rpt.conf:  /etc/asterisk/rpt.conf"
-    echo "  Backups:   /etc/asterisk/rpt_backups/"
-    echo "  Logs:      journalctl -u $SERVICE_NAME -f"
     echo "============================================"
+    if [ "$INSTALL_MODE" = "reinstall" ]; then
+        echo "  Repair complete. HenWen 2.0 is running."
+    else
+        echo "  Installation complete! HenWen 2.0 is running."
+    fi
+    echo ""
+    echo "  Open HenWen in your browser:"
+    echo "    $MAIN_URL"
+    if [ "$MAIN_URL" != "http://${IP}:${PORT}" ]; then
+        echo "    http://${IP}:${PORT}   (direct, bypasses Apache -- standard Listen only)"
+    fi
+    echo ""
+    if [ "$AMI_OK" = "0" ]; then
+        echo "  NOTE: the AMI setup step above didn't finish, so HenWen may not see"
+        echo "  your node yet. The Getting Started checklist shows how to finish it."
+        echo ""
+    fi
+    if [ "$INSTALL_MODE" != "reinstall" ]; then
+        echo "  Next:"
+        echo "    1. Create the Owner account. The first person to open the page"
+        echo "       does this, so do it now."
+        echo "    2. The Manager then opens a Getting Started checklist that walks"
+        echo "       you through the rest (AMI, node settings, HTTPS, transmit)."
+        echo ""
+    fi
+    echo "  Logs:      journalctl -u $SERVICE_NAME -f"
+    echo "  Updates:   Manager > Launch Updater"
+    echo "  Help:      https://github.com/GooseThings/HenWen2/wiki"
+    echo "============================================"
+elif [ "$HENWEN_HTTP" = "503" ]; then
+    echo ""
+    echo "ERROR: $SERVICE_NAME is running but can't open its database"
+    echo "  (/etc/asterisk/henwen2.db). Its last log lines:"
+    echo ""
+    journalctl -u "$SERVICE_NAME" -n 25 --no-pager 2>/dev/null | sed 's/^/    /'
+    echo ""
+    echo "  The asterisk user must be able to write /etc/asterisk. Check with"
+    echo "    ls -ld /etc/asterisk /etc/asterisk/henwen2.db"
+    echo "  then: sudo systemctl restart $SERVICE_NAME"
+    exit 1
 else
     echo ""
-    echo "WARNING: Service may not have started. Check:"
-    echo "  journalctl -u $SERVICE_NAME -n 50"
-    echo "  systemctl status $SERVICE_NAME"
+    echo "ERROR: $SERVICE_NAME didn't start answering on port $PORT. Its last log lines:"
+    echo ""
+    journalctl -u "$SERVICE_NAME" -n 25 --no-pager 2>/dev/null | sed 's/^/    /'
+    echo ""
+    echo "  Everything else is installed. Fix what the log shows, then:"
+    echo "    sudo systemctl restart $SERVICE_NAME"
+    echo "  Re-running the installer with --reinstall repairs packages, folders,"
+    echo "  permissions and sudo rules:"
+    echo "    sudo bash $INSTALL_DIR/scripts/install.sh --reinstall"
+    echo "  Help: https://github.com/GooseThings/HenWen2/wiki/Troubleshooting"
+    exit 1
 fi

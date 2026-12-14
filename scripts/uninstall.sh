@@ -1,5 +1,11 @@
 #!/bin/bash
-# HenWen - Uninstaller
+# HenWen 2.0 - Uninstaller
+#
+# Removes what scripts/install.sh installed: the HenWen2 service,
+# /opt/HenWen2, the henwen-sip-ws relay unit, the sudoers rule and the
+# journald cap. Asks before deleting data. Does not touch HenWen 1.x
+# (/opt/HenWen, HenWen.service, /etc/asterisk/henwen.db) if that is also on
+# the machine; 1.x ships its own uninstall.sh.
 #
 # Run as root — either `sudo bash uninstall.sh`, or `bash uninstall.sh` from a
 # root shell. sudo is a convenience here, not a dependency: this script only
@@ -41,7 +47,7 @@ fi
 
 echo ""
 echo "============================================"
-echo "  HenWen Uninstaller"
+echo "  HenWen 2.0 Uninstaller"
 echo "============================================"
 echo ""
 
@@ -55,7 +61,11 @@ echo ""
 # accounts and configuration; the consequence nobody expected is that
 # uninstall-then-reinstall silently restored working admin logins from before.
 DATA_PATHS=(
-    "/etc/asterisk/henwen.db|database: all accounts, 2FA secrets and saved integration credentials"
+    "/etc/asterisk/henwen2.db|database: all accounts, 2FA secrets and saved integration credentials"
+    "/etc/asterisk/henwen2.db-wal|database journal"
+    "/etc/asterisk/henwen2.db-shm|database journal index"
+    "/etc/asterisk/custom/henwen-sip-users.conf|per-account SIP credentials"
+    "/etc/asterisk/custom/henwen-sip-users-dialplan.conf|per-account SIP dialplan"
     "/etc/asterisk/henwen-tx.secret|SIP secret for the browser TX button"
     "/var/lib/asterisk/henwen_recordings|saved audio recordings"
     "/var/lib/asterisk/henwen_tts_voices|downloaded Piper TTS voice models"
@@ -98,30 +108,31 @@ else
     echo ""
 fi
 
-echo "Stopping and disabling HenWen service..."
-systemctl stop    HenWen 2>/dev/null || true
-systemctl disable HenWen 2>/dev/null || true
-rm -f /etc/systemd/system/HenWen.service
+echo "Stopping and disabling the HenWen2 service..."
+systemctl stop    HenWen2 2>/dev/null || true
+systemctl disable HenWen2 2>/dev/null || true
+rm -f /etc/systemd/system/HenWen2.service
 
-# Also clean up old service name if present
-systemctl stop    asl3-rpt-editor 2>/dev/null || true
-systemctl disable asl3-rpt-editor 2>/dev/null || true
-rm -f /etc/systemd/system/asl3-rpt-editor.service
+# The SIP WebSocket relay (setup/browser-tx/apply.sh) runs code from
+# /opt/HenWen2, which is about to go, so it would only crash-loop.
+systemctl stop    henwen-sip-ws 2>/dev/null || true
+systemctl disable henwen-sip-ws 2>/dev/null || true
+rm -f /etc/systemd/system/henwen-sip-ws.service
 
 systemctl daemon-reload
 
 # The sudoers rule grants the asterisk user passwordless root for a handful of
 # systemctl commands and two HenWen scripts. Leaving it behind for an app that
 # no longer exists is a standing grant pointing at paths anyone able to write
-# /opt/HenWen could recreate — so it goes unconditionally, not as part of the
+# /opt/HenWen2 could recreate — so it goes unconditionally, not as part of the
 # data prompt.
 echo "Removing sudoers rule and journald cap..."
 rm -f /etc/sudoers.d/henwen-systemctl
 rm -f /etc/systemd/journald.conf.d/99-henwen-cap.conf
 systemctl restart systemd-journald 2>/dev/null || true
 
-echo "Removing installation directory /opt/HenWen..."
-rm -rf /opt/HenWen
+echo "Removing installation directory /opt/HenWen2..."
+rm -rf /opt/HenWen2
 
 if [ "$PURGE" = "1" ]; then
     echo "Removing HenWen data and credentials..."
@@ -130,6 +141,16 @@ if [ "$PURGE" = "1" ]; then
         rm -rf "$path"
         echo "      removed $path"
     done
+    # Asterisk keeps the per-account SIP endpoints and their dialplan loaded
+    # after their files are gone; reload so the deleted credentials stop
+    # working now (same reloads as setup/sip-users/rollback.sh).
+    if systemctl is-active --quiet asterisk 2>/dev/null; then
+        echo "      Reloading Asterisk's SIP accounts and dialplan..."
+        asterisk -rx "module reload res_pjsip.so" >/dev/null 2>&1 \
+            || echo "      WARNING: PJSIP reload failed; run: sudo asterisk -rx 'module reload res_pjsip.so'"
+        asterisk -rx "dialplan reload" >/dev/null 2>&1 \
+            || echo "      WARNING: dialplan reload failed; run: sudo asterisk -rx 'dialplan reload'"
+    fi
 fi
 
 echo ""
@@ -160,4 +181,8 @@ echo "      (usually /etc/apache2/sites-*/henwen*.conf, but any vhost proxying"
 echo "      HenWen's port counts, whatever it's named — check 'apache2ctl -S')"
 echo "    The firewall rule opening the web port, if install.sh added one"
 echo "    Asterisk's own AudioSocket dialplan, if audiosocket-tap was applied"
+echo "    The #tryinclude lines setup/sip-users/apply.sh added to pjsip.conf and"
+echo "      extensions.conf (harmless once their files are gone)"
+echo "    The browser-TX endpoint setup/browser-tx/apply.sh added to Asterisk"
+echo "      (undo with setup/browser-tx/rollback.sh before uninstalling)"
 echo ""

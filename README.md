@@ -37,10 +37,29 @@ for the setup steps.
 
 ## Install
 
-There is no 2.0 installer or upgrade path from 1.x yet (Phase 6). The wiki's
+On a machine already running AllStarLink 3 with your node set up:
+
+```bash
+git clone https://github.com/GooseThings/HenWen2.git
+cd HenWen2
+sudo bash scripts/install.sh
+```
+
+The installer puts HenWen in `/opt/HenWen2` as the `HenWen2` service and
+prints the address to open. The first person to open it creates the Owner
+account, so do that straight away. The Manager then shows a Getting Started
+checklist of what's left.
+
+The installer checks the machine before changing anything. It stops without
+changing anything if HenWen 1.x is installed (there's no 1.x upgrade path
+yet), or if 2.0 is already installed. To update 2.0, use Manager > Launch
+Updater. To repair an install, run `sudo bash /opt/HenWen2/scripts/install.sh
+--reinstall`. To remove HenWen, run `sudo bash /opt/HenWen2/scripts/uninstall.sh`,
+which asks before deleting accounts and data.
+
+See the wiki's
 [Installation](https://github.com/GooseThings/HenWen2/wiki/Installation) page
-covers requirements, commissioning a node, and updating an existing 2.0
-checkout.
+for details.
 
 ## Documentation
 

@@ -151,7 +151,7 @@ BACKUP_DIR      = os.environ.get("BACKUP_DIR",      "/etc/asterisk/rpt_backups")
 SECRET_KEY      = os.environ.get("SECRET_KEY",      "henwen-change-me")
 PORT            = int(os.environ.get("PORT",         5000))
 HOST            = os.environ.get("HOST",             "0.0.0.0")
-DB_PATH         = os.environ.get("DB_PATH",          "/etc/asterisk/henwen.db")
+DB_PATH         = os.environ.get("DB_PATH",          "/etc/asterisk/henwen2.db")
 AMI_HOST        = os.environ.get("AMI_HOST",         "127.0.0.1")
 AMI_PORT        = int(os.environ.get("AMI_PORT",     5038))
 # HenWen's own manager.conf user, created by scripts/ami-setup.sh. Not [admin]: the
@@ -1845,13 +1845,69 @@ def _get_active_kiosk_banner():
 ROLE_RANK = {'user': 0, 'admin': 1, 'superuser': 2, 'owner': 3}
 
 
-def is_auth_configured():
+# One rule for every place an account name is chosen: first-run setup,
+# Manager > User Management, and invite acceptance.
+USERNAME_RE   = re.compile(r'^[A-Za-z0-9_.-]{2,32}$')
+USERNAME_RULE = ("Username must be 2 to 32 characters: letters, digits, "
+                 "and . _ - (no spaces).")
+
+_auth_db_error_logged = None
+
+
+def _auth_state():
+    """('configured', None), ('setup', None), or ('db_error', message).
+
+    A database error used to count as "not configured", which put the whole
+    site into first-run mode: a briefly locked or unreadable database offered
+    "Create Account" -- as owner -- to any visitor. It is now its own state,
+    and the login page explains it instead (see _db_error_help())."""
+    global _auth_db_error_logged
     try:
         row = get_db().execute(
-            "SELECT id FROM users WHERE role IN ('owner', 'superuser')").fetchone()
-        return row is not None
-    except Exception:
-        return False
+            "SELECT id FROM users WHERE role IN ('owner', 'superuser') LIMIT 1").fetchone()
+    except Exception as e:
+        msg = f"{type(e).__name__}: {e}"
+        if msg != _auth_db_error_logged:      # once per distinct error, not per request
+            _auth_db_error_logged = msg
+            log("ERROR", f"[AUTH] Can't read the account database {DB_PATH}: {msg}")
+        # The raw exception stays in the journal; visitors (this page is
+        # public) get one of a few fixed descriptions.
+        return ("db_error", _db_error_kind(e))
+    _auth_db_error_logged = None
+    return ("configured", None) if row else ("setup", None)
+
+
+def _db_error_kind(exc):
+    text = str(exc).lower()
+    if "locked" in text or "busy" in text:
+        return "The database is locked by another program."
+    if "readonly" in text or "read-only" in text or "permission" in text or isinstance(exc, PermissionError):
+        return "HenWen isn't allowed to write the database or its folder."
+    if "unable to open" in text or isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+        return "The database file or its folder can't be opened."
+    if "malformed" in text or "not a database" in text or "corrupt" in text:
+        return "The database file is damaged."
+    if "disk" in text and ("full" in text or "i/o" in text):
+        return "The disk is full or failing."
+    return "Unexpected database error (details in the service log)."
+
+
+def is_auth_configured():
+    return _auth_state()[0] == "configured"
+
+
+def _db_error_help(detail):
+    """What the login page shows when the account database can't be opened.
+    The service runs as 'asterisk', which must be able to write the
+    database's directory (SQLite also creates -wal/-shm files beside it)."""
+    db_dir = os.path.dirname(DB_PATH) or "."
+    return {
+        "detail": detail,
+        "path": DB_PATH,
+        "dir": db_dir,
+        "service": SERVICE_NAME,
+        "user": pwd.getpwuid(os.getuid()).pw_name,
+    }
 
 
 @app.before_request
@@ -1921,7 +1977,18 @@ def check_auth():
     endpoint  = request.endpoint
     is_public = endpoint in _PUBLIC
 
-    if not is_auth_configured():
+    auth_state, auth_detail = _auth_state()
+    if auth_state == "db_error":
+        # Fail closed: nothing but the login page (which explains the
+        # problem) and static files, and never first-run setup.
+        if endpoint in ('login', 'static'):
+            return None
+        if request.path.startswith('/api/'):
+            return jsonify({"error": "HenWen can't open its account database",
+                            "detail": auth_detail}), 503
+        return redirect(url_for('login'))
+
+    if auth_state == "setup":
         # Before any account exists, the *only* page worth showing is the
         # first-run "Create Account" screen — and the kiosk board is public,
         # so without this it renders normally and gives a brand-new owner no
@@ -2350,7 +2417,13 @@ def _verify_totp_or_recovery(db, user, code):
 @app.route("/login", methods=["GET", "POST"])
 @limiter.limit("10 per minute; 50 per hour")
 def login():
-    setup_mode = not is_auth_configured()
+    auth_state, auth_detail = _auth_state()
+    if auth_state == "db_error":
+        # Neither sign-in nor first-run setup can work; say why and how to fix
+        # it rather than showing a form that would only fail.
+        return render_template("login.html", setup_mode=False,
+                               db_error=_db_error_help(auth_detail), error=None), 503
+    setup_mode = auth_state == "setup"
 
     if request.method == "POST":
         username = request.form.get("username", "").strip()
@@ -2358,31 +2431,55 @@ def login():
 
         if setup_mode:
             confirm = request.form.get("confirm_password", "")
-            if not username:
+
+            def _again(error):
+                # Keep what they typed in the username box; never the passwords.
                 return render_template("login.html", setup_mode=True,
-                                       error="Username is required.")
+                                       error=error, username=username)
+
+            if not USERNAME_RE.match(username):
+                return _again(USERNAME_RULE)
+            if password != confirm:
+                return _again("Passwords do not match.")
             pw_error = _validate_new_password(password)
             if pw_error:
-                return render_template("login.html", setup_mode=True, error=pw_error)
-            if password != confirm:
-                return render_template("login.html", setup_mode=True,
-                                       error="Passwords do not match.")
+                return _again(pw_error)
             db = get_db()
-            existing = db.execute("SELECT id FROM users WHERE username=? COLLATE NOCASE",
-                                  (username,)).fetchone()
-            if existing:
-                return render_template("login.html", setup_mode=True,
-                                       error=f"Username '{username}' already exists.")
-            # The very first account is the node Owner — top of the role
+            # SQLite's UNIQUE is case-sensitive; HenWen's usernames aren't.
+            if db.execute("SELECT 1 FROM users WHERE username=? COLLATE NOCASE",
+                          (username,)).fetchone():
+                return _again(f"The username '{username}' is already taken. Choose another.")
+            # The very first account is the node Owner -- top of the role
             # hierarchy, since there's no one else yet to have granted it.
-            db.execute("INSERT OR REPLACE INTO users (username, password_hash, role) VALUES (?,?,?)",
-                       (username, generate_password_hash(_peppered(password)), "owner"))
+            # Created only if no owner/superuser exists *at the moment of the
+            # write*: the check above ran at the start of this request, and
+            # two people submitting the form at once must not both become
+            # owner. (This replaces an INSERT OR REPLACE that could also
+            # overwrite an existing row with the same username.)
+            try:
+                cur = db.execute(
+                    "INSERT INTO users (username, password_hash, role) "
+                    "SELECT ?, ?, 'owner' WHERE NOT EXISTS "
+                    "(SELECT 1 FROM users WHERE role IN ('owner', 'superuser'))",
+                    (username, generate_password_hash(_peppered(password))))
+            except sqlite3.IntegrityError:
+                db.rollback()
+                return _again(f"The username '{username}' is already taken. Choose another.")
+            if cur.rowcount == 0:
+                db.rollback()
+                log("WARN", f"[AUTH] First-run setup for '{username}' refused: "
+                            "an owner account was created a moment earlier")
+                return render_template(
+                    "login.html", setup_mode=False, username="",
+                    error="Someone finished setting up this node a moment ago. "
+                          "Sign in with that account, or ask its owner for one.")
             db.commit()
-            new_user = db.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+            new_user = db.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone()
             _establish_session(new_user)
             _seed_default_favorites(new_user["id"])
             _record_login_event('login', username, new_user, 'setup')
             log("INFO", f"[AUTH] Initial account created for '{username}' (role=owner)")
+            # The Manager opens on the Getting Started checklist.
             return redirect(url_for('index'))
 
         # Normal login
@@ -2409,7 +2506,7 @@ def login():
     # GET
     if not setup_mode and session.get('logged_in'):
         return redirect(url_for('index'))
-    return render_template("login.html", setup_mode=setup_mode, error=None)
+    return render_template("login.html", setup_mode=setup_mode, error=None, username="")
 
 
 @app.route("/logout", methods=["POST"])
@@ -2665,7 +2762,7 @@ def accept_invite():
         username = request.form.get("username", "").strip()
         new_pw   = request.form.get("new_password", "")
         confirm  = request.form.get("confirm_password", "")
-        if not re.match(r'^[A-Za-z0-9_.-]{2,32}$', username):
+        if not USERNAME_RE.match(username):
             return render_template("invite-accept.html", stage="accept", token=token, role=inv["role"],
                                    error="Username must be 2-32 chars: letters, digits, _ . -")
         pw_error = _validate_new_password(new_pw)
@@ -7717,7 +7814,7 @@ def api_users_create():
     if "can_record" in data and caller_role != "owner":
         return jsonify({"error": "Only the owner can grant recording access"}), 403
     can_record = bool(data.get("can_record", False))
-    if not re.match(r'^[A-Za-z0-9_.-]{2,32}$', username):
+    if not USERNAME_RE.match(username):
         return jsonify({"error": "Username must be 2-32 chars: letters, digits, _ . -"}), 400
     try:
         callsign = _users_parse_callsign(data) or None
@@ -8835,6 +8932,180 @@ def api_sysinfo():
         "auth_configured":       is_auth_configured(),
         "auth_user":             session.get("username", "") if is_auth_configured() else "",
     })
+
+
+# ── Getting Started checklist ────────────────────────────────────────────────
+#
+# What a new install still needs, shown on the Manager dashboard to the Owner
+# and Superusers until they hide it. Every step reads the same status the rest
+# of the app already uses (AMI connection, SECRET_KEY, rpt.conf, the ASL Web
+# UI, Apache vhosts, the TX secret, the SIP includes), so it can't drift from
+# the diagnostics pages. Each step names exactly where to go or what to run;
+# commands are built from APP_DIR/SERVICE_NAME so they're right for this
+# install.
+
+SETUP_CHECKLIST_HIDDEN_KEY = "setup_checklist_hidden"
+
+
+def _wiki(page):
+    return f"https://github.com/{GITHUB_REPO}/wiki/{page}"
+
+
+def _any_https_vhost():
+    for v in _find_henwen_apache_vhosts():
+        try:
+            if re.search(r'^\s*SSLEngine\s+on\b', open(v).read(), re.M | re.I):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def setup_checklist(request_is_secure=False, username=""):
+    """[{id, title, level, done, detail, actions}] for the dashboard card.
+    level: 'required' (HenWen doesn't work properly without it),
+    'recommended', or 'optional' (features you may not want)."""
+    items = []
+
+    def add(id_, title, level, done, detail, actions=()):
+        items.append({"id": id_, "title": title, "level": level, "done": bool(done),
+                      "detail": detail, "actions": list(actions)})
+
+    def page(p, label):
+        return {"kind": "page", "page": p, "label": label}
+
+    def cmd(c):
+        return {"kind": "command", "command": c}
+
+    def link(url, label):
+        return {"kind": "link", "url": url, "label": label}
+
+    add("account", "Create the Owner account", "required", True,
+        "Done. Add everyone else under User Management.",
+        [page("user-mgmt", "User Management")])
+
+    # Asterisk + HenWen's own AMI login
+    ast_active = get_asterisk_status().get("active")
+    ami_user   = (parse_manager_conf().get("user") or "").strip()
+    ami_setup  = f"sudo bash {os.path.join(SCRIPTS_DIR, 'ami-setup.sh')}"
+    if not ast_active:
+        add("ami", "Connect HenWen to Asterisk", "required", False,
+            "Asterisk isn't running, so HenWen can't see the node. Start it, then "
+            "check AMI Diagnostics.",
+            [cmd("sudo systemctl start asterisk"), page("ami-diag", "AMI Diagnostics")])
+    elif not _ami_connected:
+        add("ami", "Connect HenWen to Asterisk", "required", False,
+            "HenWen can't log in to Asterisk's manager interface (AMI). Run the AMI "
+            "setup script: it creates HenWen's own AMI user and restarts HenWen.",
+            [cmd(ami_setup), page("ami-diag", "AMI Diagnostics")])
+    elif ami_user.lower() != AMI_DEDICATED_USER:
+        add("ami", "Give HenWen its own AMI user", "required", False,
+            f"HenWen is logged in as the shared '{ami_user or 'unknown'}' AMI user. The "
+            "ASL Web UI can change that user's password and cut HenWen off. Run the "
+            "AMI setup script to give HenWen its own.",
+            [cmd(ami_setup), page("ami-diag", "AMI Diagnostics")])
+    else:
+        add("ami", "Connect HenWen to Asterisk", "required", True,
+            f"Connected as HenWen's own '{AMI_DEDICATED_USER}' AMI user.",
+            [page("ami-diag", "AMI Diagnostics")])
+
+    secret_default = SECRET_KEY in DEFAULT_SECRET_KEYS
+    add("secret_key", "Replace the default secret key", "required", not secret_default,
+        ("Still using the key that ships with HenWen. Anyone who knows it could forge "
+         "a login. Generate a new one under System Settings (HenWen restarts and "
+         "everyone signs in again).") if secret_default else
+        "This install has its own key.",
+        [page("settings", "System Settings")])
+
+    # A local node in rpt.conf
+    content = read_conf_file(RPT_CONF_PATH)
+    nodes   = get_node_numbers(content) if content else []
+    if content is None:
+        detail = (f"HenWen can't read {RPT_CONF_PATH}. AllStarLink 3 must be installed "
+                  "and its node set up first (for example with sudo asl-menu).")
+    elif not nodes:
+        detail = (f"No node is defined in {RPT_CONF_PATH} yet. Set your node up with "
+                  "sudo asl-menu or the ASL Web UI.")
+    else:
+        detail = "Node" + ("s " if len(nodes) > 1 else " ") + ", ".join(nodes) + " found."
+    add("node", "Set up your AllStarLink node", "required", bool(nodes), detail,
+        [link("https://allstarlink.github.io/", "AllStarLink 3 manual")])
+
+    web_ui = asl_web_ui_status()
+    if web_ui.get("reachable"):
+        detail, done = "Node settings open in the ASL Web UI from HenWen's menu.", True
+    elif web_ui.get("installed"):
+        detail, done = ("The ASL Web UI is installed but not reachable through HenWen's "
+                        "site yet. Run its setup script."), False
+    else:
+        detail, done = ("HenWen 2.0 edits node settings through AllStarLink's ASL Web "
+                        "UI (Debian 13). Until it's installed, use sudo asl-menu."), False
+    web_actions = [link(_wiki("Running-with-the-ASL-Web-UI"), "How to set it up")]
+    if web_ui.get("installed") and not done:
+        web_actions.insert(0, cmd(f"sudo bash {os.path.join(SETUP_DIR, 'asl-web-ui', 'apply.sh')}"))
+    add("asl_web_ui", "Edit node settings in the browser", "recommended", done, detail,
+        web_actions)
+
+    https = bool(request_is_secure) or _any_https_vhost()
+    add("https", "Serve HenWen over HTTPS", "optional", https,
+        "Done." if https else
+        ("Browsers only allow the microphone (Transmit) and low-latency Listen on an "
+         "HTTPS page. Skip this if you only want to view the board and use the "
+         "standard Listen stream."),
+        [] if https else
+        [cmd(f"sudo bash {os.path.join(SETUP_DIR, 'browser-tx', 'setup-https.sh')}"),
+         link(_wiki("Listen-and-Transmit"), "Other ways to add HTTPS")])
+
+    try:
+        with open(TX_SECRET_PATH) as f:
+            tx_on = bool(f.read().strip())
+    except OSError:
+        tx_on = False
+    add("browser_tx", "Turn on transmit from the browser", "optional", tx_on,
+        "Done." if tx_on else
+        "Lets signed-in users key the node from the Status Board. Needs HTTPS. "
+        "One button on the TX Diagnostics page.",
+        [page("tx-diag", "TX Diagnostics")])
+
+    sip_ready = sip_include_status().get("ready")
+    add("sip_users", "Give each account its own call", "optional", sip_ready,
+        "Done." if sip_ready else
+        "Each account with a callsign gets its own audio call into the node, with "
+        "no echo of their own voice. One button on the TX Diagnostics page.",
+        [page("tx-diag", "TX Diagnostics"), link(_wiki("Per-user-SIP-Setup"), "Details")])
+
+    row = get_db().execute("SELECT callsign FROM users WHERE username=?",
+                           (username,)).fetchone() if username else None
+    has_cs = bool(row and row["callsign"])
+    add("callsign", "Add your callsign to your account", "optional", has_cs,
+        "Done." if has_cs else
+        "Needed for your own call (the step above) and shown to others while you listen.",
+        [page("user-mgmt", "User Management")])
+    return items
+
+
+@app.route("/api/setup/checklist", methods=["GET", "POST"])
+def api_setup_checklist():
+    """GET: the Getting Started checklist. POST {"hidden": bool}: collapse or
+    reopen it. Owner and Superuser only."""
+    if session.get("role") not in ("owner", "superuser"):
+        return jsonify({"error": "Owner or Superuser access required"}), 403
+    if request.method == "POST":
+        hidden = bool((request.get_json(silent=True) or {}).get("hidden"))
+        set_setting(SETUP_CHECKLIST_HIDDEN_KEY, "1" if hidden else "0")
+        return jsonify({"ok": True, "hidden": hidden})
+    items = setup_checklist(request.is_secure, session.get("username", ""))
+    required = [i for i in items if i["level"] == "required"]
+    resp = jsonify({
+        "items": items,
+        "hidden": get_setting(SETUP_CHECKLIST_HIDDEN_KEY, "0") == "1",
+        "required_done": sum(i["done"] for i in required),
+        "required_total": len(required),
+        "done": sum(i["done"] for i in items),
+        "total": len(items),
+    })
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
 
 
 @app.route("/api/aprs/stations")

@@ -37,7 +37,7 @@ MARKER="HenWen low-latency RX audio"
 STAMP=$(date +%Y%m%d-%H%M%S)
 BACKUP_DIR="/root/henwen-ws-audio-backup-$STAMP"
 
-# Must match AUDIO_WS_PORT in HenWen.service (default 8098 if that's unset
+# Must match AUDIO_WS_PORT in HenWen2.service (default 8098 if that's unset
 # there too — see app.py's own AUDIO_WS_PORT constant).
 WS_PORT="${AUDIO_WS_PORT:-8098}"
 
